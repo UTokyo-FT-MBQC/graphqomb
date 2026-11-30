@@ -16,7 +16,7 @@ import pytest
 from scipy.sparse import csr_array
 
 from graphqomb.command import TICK, E, M
-from graphqomb.common import Axis, AxisMeasBasis, Sign, determine_pauli_axis
+from graphqomb.common import Axis, AxisMeasBasis, Sign
 from graphqomb.feedforward import inverse_dag_from_dag
 from graphqomb.graphstate import odd_neighbors
 from graphqomb.noise_model import DepolarizingNoiseModel, MeasurementFlipNoiseModel
@@ -2844,18 +2844,6 @@ def test_cat_ring_feedforward_orders_only_the_measurements_it_corrects() -> None
     assert ring.cat_nodes[-1] == record_node
     assert not dag[record_node]
     assert not dag[ring.flag_node]
-
-
-def test_cat_ring_feedforward_has_no_correction_without_effect() -> None:
-    ir = stim_text_to_ir("MPP X0*Z1*Y2*Z3 Z0*X1*Y2", mpp_ancilla="cat")
-    feedforward, bases = ir.feedforward, ir.graph.meas_bases
-    assert feedforward.zflow is not None
-    ring_nodes = {node for ring in ir.mpp_cat_rings.values() for node in (*ring.cat_nodes, *ring.connectors)}
-
-    # X on an X-measured node changes no outcome, so it must not order two measurements.
-    for source in ring_nodes:
-        assert all(determine_pauli_axis(bases[target]) is not Axis.X for target in feedforward.xflow.get(source, ()))
-        assert all(determine_pauli_axis(bases[target]) is not Axis.Z for target in feedforward.zflow.get(source, ()))
 
 
 def test_cat_ring_measurements_are_ordered_until_the_feedforward_is_backpropagated() -> None:

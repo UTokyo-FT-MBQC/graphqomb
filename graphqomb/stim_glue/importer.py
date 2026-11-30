@@ -13,7 +13,7 @@ This module provides:
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -2031,7 +2031,14 @@ def _mpp_fragment(
         stim_to_qubit=stim_to_qubit,
         context=context,
     )
-    return replace(fragment, mpp_extractions=(extraction,))
+    return _Fragment(
+        graph=fragment.graph,
+        xflow=fragment.xflow,
+        record_nodes=fragment.record_nodes,
+        mpp_extractions=(extraction,),
+        cat_rings=fragment.cat_rings,
+        mpp_legs=fragment.mpp_legs,
+    )
 
 
 def _mpp_ancilla_kind(tag: str, default: Literal["single", "cat"]) -> Literal["single", "cat"]:
@@ -2127,8 +2134,7 @@ def _mpp_graph_fragment(  # ruff:ignore[too-many-arguments]
         legs = legs_by_row[row]
         leg_ancillas: Sequence[int] = [ancilla] * len(legs)
         if row in cat_rows and len(legs) >= _MIN_CAT_LEGS:
-            ring = _split_ancilla_into_cat(result.graph, ancilla, legs, coordinates)
-            xflow.update(_cat_wire_flow(ring))
+            ring = _split_ancilla_into_cat(result.graph, ancilla, legs, xflow, coordinates)
             cat_rings[record_indices[row]] = ring
             leg_ancillas = ring.cat_nodes
         mpp_legs[record_indices[row]] = tuple(zip(leg_ancillas, legs, strict=True))
@@ -2173,18 +2179,24 @@ def _split_ancilla_into_cat(
     graph: GraphState,
     ancilla: int,
     legs: Sequence[int],
+    xflow: dict[int, set[int]],
     coordinates: Mapping[int, tuple[float, ...]],
 ) -> MppCatRing:
     r"""Replace a product ancilla by a ring of cat nodes, one per data leg.
 
     legs lists the data nodes joined to the ancilla in the order of the
-    product's targets. The ancilla becomes a ring
-    :math:`a_1 - c_1 - a_2 - \cdots - a_w - c_w - a_1` of X-measured nodes.
-    Cat node :math:`a_i` keeps leg i, connector :math:`c_i` joins :math:`a_i`
-    to :math:`a_{i+1}`, and the original ancilla is the last cat node
+    product's targets. The ancilla becomes a teleportation wire
+    :math:`a_1 - c_1 - a_2 - \cdots - a_w` of X-measured nodes. Cat node
+    :math:`a_i` keeps leg i, connector :math:`c_i` joins :math:`a_i` to
+    :math:`a_{i+1}`, and the original ancilla is the last cat node
     :math:`a_w`, so its basis, its edges to other ancillas, and its record
-    node are unchanged. A fault on a cat node reaches at most one data leg.
-    `_cat_wire_flow` gives the correction flow of the ring.
+    node are unchanged. The wire flow :math:`a_i \to c_i \to a_{i+1}` makes
+    the corrected record of :math:`a_w` the parity of all cat outcomes. A
+    closing connector :math:`c_w` between :math:`a_w` and :math:`a_1` has a
+    deterministic corrected record, which flags a single fault on the wire.
+    A fault on a cat node then reaches at most one data leg.
+    `_simplify_cat_ring_flow` later removes the corrections of the wire flow
+    that change no outcome.
 
     coordinates holds the coordinates of the ancilla and of its data nodes
     before the split. Every cat node, the original ancilla included, is
@@ -2228,28 +2240,10 @@ def _split_ancilla_into_cat(
         graph.add_edge(connector, left)
         graph.add_edge(connector, right)
         connectors.append(connector)
+    for position, cat_node in enumerate(cat_nodes[:-1]):
+        xflow[cat_node] = {connectors[position]}
+        xflow[connectors[position]] = {cat_nodes[position + 1]}
     return MppCatRing(cat_nodes=tuple(cat_nodes), connectors=tuple(connectors))
-
-
-def _cat_wire_flow(ring: MppCatRing) -> dict[int, set[int]]:
-    r"""Return the wire flow :math:`a_i \to c_i \to a_{i+1}` of a cat ring.
-
-    The flow makes the corrected record of the last cat node :math:`a_w` the
-    parity of all cat outcomes, and that of the closing connector :math:`c_w`
-    the parity of all connector outcomes. The latter is deterministic and
-    flags a single fault on the ring. `_simplify_cat_ring_flow` removes the
-    corrections of this flow that change no outcome.
-
-    Returns
-    -------
-    `dict`\[`int`, `set`\[`int`\]\]
-        Correction set of each cat node and connector before :math:`a_w`.
-    """
-    flow: dict[int, set[int]] = {}
-    for position, cat_node in enumerate(ring.cat_nodes[:-1]):
-        flow[cat_node] = {ring.connectors[position]}
-        flow[ring.connectors[position]] = {ring.cat_nodes[position + 1]}
-    return flow
 
 
 def _simplify_cat_ring_flow(fragment: _Fragment, xflow: dict[int, set[int]], zflow: dict[int, set[int]]) -> None:
@@ -2270,15 +2264,11 @@ def _simplify_cat_ring_flow(fragment: _Fragment, xflow: dict[int, set[int]], zfl
     sources = {node for ring in fragment.cat_rings.values() for node in (*ring.cat_nodes[:-1], *ring.connectors[:-1])}
     if not sources:
         return
-    simplified = pauli_simplification(
+    simplified_x, simplified_z = pauli_simplification(
         fragment.graph, {node: xflow[node] for node in sources}, {node: zflow[node] for node in sources}
     )
-    for flow, kept in zip((xflow, zflow), simplified, strict=True):
-        for node, targets in kept.items():
-            if targets:
-                flow[node] = targets
-            else:
-                del flow[node]
+    xflow.update(simplified_x)
+    zflow.update(simplified_z)
 
 
 def _add_relocated_io_nodes(
