@@ -371,6 +371,29 @@ def mpp_targets_to_products(targets: Sequence[stim.GateTarget]) -> list[PauliSup
     return [support for support, _sign in signed_products]
 
 
+def remap_qubit_target(target: stim.GateTarget, wire_of: Mapping[int, int]) -> stim.GateTarget | int:
+    """Map one Stim gate target onto its current wire id.
+
+    Returns
+    -------
+    ``stim.GateTarget`` | `int`
+        Remapped target, or the unchanged non-qubit target.
+    """
+    qubit_value = target.qubit_value
+    if qubit_value is None:
+        return target
+    wire = wire_of.get(int(qubit_value), int(qubit_value))
+    if target.pauli_type == "X":
+        return stim.target_x(wire, invert=target.is_inverted_result_target)
+    if target.pauli_type == "Y":
+        return stim.target_y(wire, invert=target.is_inverted_result_target)
+    if target.pauli_type == "Z":
+        return stim.target_z(wire, invert=target.is_inverted_result_target)
+    if target.is_inverted_result_target:
+        return stim.target_inv(wire)
+    return wire
+
+
 def mpp_targets_to_signed_products(
     targets: Sequence[stim.GateTarget],
 ) -> list[tuple[PauliSupport, Sign]]:

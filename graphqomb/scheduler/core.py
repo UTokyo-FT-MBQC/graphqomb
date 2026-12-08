@@ -717,8 +717,8 @@ class Scheduler:
 
         Note
         ----
-        After solving, any unscheduled entanglement times (with `None` value) are
-        automatically scheduled using `auto_schedule_entanglement()`.
+        Each successful solve replaces the complete schedule, including CZ times.
+        Apply `sequence_entanglement` to the new schedule to order its edges.
         """
         if config is None:
             config = ScheduleConfig(Strategy.MINIMIZE_TIME)
@@ -738,20 +738,8 @@ class Scheduler:
             return False
 
         prepare_time, measure_time = result
-        prep_time = {
-            node: prepare_time.get(node, None) for node in self.graph.nodes - self.graph.input_node_indices.keys()
-        }
-        meas_time = {
-            node: measure_time.get(node, None) for node in self.graph.nodes - unmeasured_output_nodes(self.graph)
-        }
-
-        self.prepare_time = prep_time
-        self.measure_time = meas_time
-
-        # Auto-schedule unscheduled entanglement times before compression so
-        # slice-0 entanglement remains part of the executable time set.
-        if any(time is None for time in self.entangle_time.values()):
-            self.auto_schedule_entanglement()
+        # Compute every CZ time from the new preparation times before compression.
+        self.manual_schedule(prepare_time, measure_time, entangle_time={})
 
         # Compress the schedule to minimize time indices
         timings = compress_schedule(self.prepare_time, self.measure_time, self.entangle_time)

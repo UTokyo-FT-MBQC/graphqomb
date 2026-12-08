@@ -20,23 +20,47 @@ instrument, not a circuit-level noise model or fault-distance guarantee.
 Contract and boundary policy
 ----------------------------
 
-Windows are defined by instruction boundaries after expanding ``REPEAT``.
-``M``, ``MX``, and ``MY`` end a window and trigger an extraction attempt.
-Other record-producing instructions, including ``MR`` variants, ``MPP``, pair
-measurements, and ``MPAD``, flush the accumulated window unchanged, and so do
-the ``T`` and ``T_DAG`` transport gates of the Clifford+T importer. Resets,
-``TICK``, and annotations do not themselves split a window; instructions left
-at circuit end are copied unchanged. A multi-target measurement instruction
-is one boundary. If a QEC round reads X and Z checks in separate instructions,
-those instructions end separate windows, which can limit extraction coverage.
-With ``interacting_probes=True`` a window that the default rule rejects is
-analyzed together with the single-qubit readouts that directly follow it; see
-`Interacting probes`_. ``rewritten_rounds`` counts rewritten windows, not
-inferred QEC rounds.
+After expanding ``REPEAT``, the pass collects the gates preceding each
+layer of ``M``, ``MX``, and ``MY`` readouts. One layer can contain several
+instructions with different axes and tags. For example, ``M[a] 6`` followed
+by ``M[b] 7`` exposes the same candidate probes as ``M 6 7``, and each
+extracted product keeps its own tag. Record annotations between readouts
+are remapped to their original outcomes.
 
-An extraction window ends at a single-qubit measurement instruction. Candidate
-probe lifetimes have an explicit reset inside that window, are measured at its
-end, and have no further quantum use before another reset or circuit end.
+A ``TICK`` after a readout starts a new layer, so terminal data readout can
+be separated from syndrome readout. With ``interacting_probes=True``, the
+probes of one window can be read in successive ticks. When a later tick
+reads a probe prepared in the window, the consecutive readouts across ticks
+are analyzed together first, and the layer alone if that group is rejected.
+Otherwise the layer is analyzed first, and together with the readouts of
+the later ticks if it is rejected.
+A Pauli-target observable ends a readout group. Other record-producing
+instructions (including ``MR``, ``MPP``, pair measurements, and ``MPAD``) and
+the ``T`` and ``T_DAG`` transport gates flush the pending gates unchanged.
+``rewritten_rounds`` counts accepted windows.
+
+A layer is rewritten as a whole or, if it is rejected, in its leading part.
+Data qubits that are reset in the window and read in the same layer, as in
+a one-round experiment without that ``TICK``, are candidate probes too, and
+the complete layer then fails. The default rule is retried on the readout
+instructions before the first one whose candidate shares a gate with a
+candidate read up to that instruction, and finally on the first readout
+instruction alone. The remaining readouts are copied unchanged. For example,
+after ``R 0 1 2 3 4`` and the ``CX`` gates of a repetition code, the readouts
+``M[a] 3``, ``M[b] 4``, ``M 0 1 2`` become the two tagged products followed
+by ``M 0 1 2``. Readouts of one instruction are not separated: ``M 3 4 0 1 2``
+stays in gate form.
+
+Candidate probes have an explicit reset inside the window, a measurement in
+its readout group, and no further quantum use before another reset or circuit end.
+They also share a gate with another qubit after their last reset in the
+window. A gate before that reset, or a Pauli gate controlled by a
+measurement record, does not count. A qubit that is reset and read without
+such a gate, such as a reference qubit, is not a candidate. Its reset and
+its readout are retained, wherever the readout is placed in the layer. For example, after ``R 6 7 8`` and ``CX`` gates from data qubits
+onto qubits 6 and 7 only, the readouts ``M[a] 6``, ``M[b] 7``,
+``M[reference] 8`` and the single instruction ``M 6 7 8`` both give the two
+products followed by the readout of qubit 8.
 All other coordinates are treated as arbitrary quantum inputs to the window.
 The policy permits discarding the candidate probes' terminal states; it does
 not infer a user's intended logical subsystem from detector annotations.
@@ -147,15 +171,16 @@ share a Bell pair and measure its X product and its Z product:
 The result measures ``MPP Z0*Z1 X0*X1`` and then applies ``CX rec[-2] 1``.
 The default rule keeps this window, because its probes interact.
 
-A window is first tried with the default rule. If that rule rejects it, the
-window is analyzed together with the single-qubit readouts that directly
-follow its first readout, with only annotations between them. The two
-readout instructions above therefore belong to one window. The analysis reads
-the stabilizer flows of the window with ``stim.Circuit.flow_generators``:
+The pass tries the independent-probe rule on the complete readout layer
+first. If it fails, the pass uses ``stim.Circuit.flow_generators`` to analyze
+the joint action on the probes and data:
 
-* Each probe record must be a Pauli product of the window input. These
-  products become the ``MPP`` instructions, emitted before the retained data
-  operations of the window.
+* Leading data resets are emitted before the products. A reset instruction
+  that prepares both data and probes is split by target. Probe preparations
+  stay in the flow calculation, which treats the prepared data wires as
+  arbitrary inputs. This also covers the first round of a memory experiment.
+* Each probe record must measure a Pauli product of those inputs. The
+  products are emitted before the remaining data operations.
 * The remaining action must be the retained data operations followed by Pauli
   gates controlled by the probe records. These are emitted as
   record-controlled ``CX`` and ``CZ`` gates, which the importer lowers into
@@ -168,18 +193,14 @@ the stabilizer flows of the window with ``stim.Circuit.flow_generators``:
 Every emitted ``MPP`` and every retained readout keeps the tag of the readout
 instruction it comes from, as under the default rule.
 
-A window outside this form is copied unchanged, and ``retained_reasons``
-names the reason. Two cases to know:
+If the flow analysis also rejects the layer, only the default rule is retried
+on its leading readouts, as described in `Contract and boundary policy`_.
+The flow analysis is not applied to a part of a layer, because it would turn
+the probes left out of that part into data of the products.
 
-* A probe with a deterministic record is not extracted.
-* A data reset in the same window as the extraction retains the window. The
-  products are emitted at the window input, before the reset, and are then
-  not Pauli products of that input. In a memory experiment whose first round
-  shares its window with the data resets, that round stays in gate form and
-  the later rounds are rewritten. A boundary between the data resets and the
-  first round, such as an ``MPAD`` instruction, lets the first round be
-  rewritten as well. The default rule has no such limit, because it emits its
-  products after the retained operations.
+A window outside this form is copied unchanged, and ``retained_reasons``
+names the reason for a rejected candidate. A deterministic probe record or a
+data reset later in the gate sequence can prevent the required factorization.
 
 Target order
 ------------

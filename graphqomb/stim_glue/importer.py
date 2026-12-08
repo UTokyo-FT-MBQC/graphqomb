@@ -42,6 +42,7 @@ from graphqomb.stim_glue._parse import (
     pauli_products_commute,
     plain_qubit_target,
     record_targets_to_absolute_indices,
+    remap_qubit_target,
     stim_mpp_extraction_from_records,
 )
 from graphqomb.stim_glue._t_gates import T_ANGLES, inject_t_measurements
@@ -978,7 +979,7 @@ def _split_reused_reset_wires(circuit: stim.Circuit) -> _ResetLifetimeSplit:
             continue
         result.append(
             name,
-            [_remap_qubit_target(target, wire_of) for target in instruction.targets_copy()],
+            [remap_qubit_target(target, wire_of) for target in instruction.targets_copy()],
             instruction.gate_args_copy(),
             tag=instruction.tag,
         )
@@ -1030,29 +1031,6 @@ def _warn_on_partial_coordinate_coverage(
             "importer cannot inherit the original qubit's coordinates."
         )
         warnings.warn(msg, stacklevel=3)
-
-
-def _remap_qubit_target(target: stim.GateTarget, wire_of: Mapping[int, int]) -> stim.GateTarget | int:
-    """Map one Stim gate target onto its current wire id.
-
-    Returns
-    -------
-    ``stim.GateTarget`` | `int`
-        Remapped target, or the unchanged non-qubit target.
-    """
-    qubit_value = target.qubit_value
-    if qubit_value is None:
-        return target
-    wire = wire_of.get(int(qubit_value), int(qubit_value))
-    if target.pauli_type == "X":
-        return stim.target_x(wire, invert=target.is_inverted_result_target)
-    if target.pauli_type == "Y":
-        return stim.target_y(wire, invert=target.is_inverted_result_target)
-    if target.pauli_type == "Z":
-        return stim.target_z(wire, invert=target.is_inverted_result_target)
-    if target.is_inverted_result_target:
-        return stim.target_inv(wire)
-    return wire
 
 
 @dataclass

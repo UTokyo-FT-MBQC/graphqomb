@@ -2828,6 +2828,21 @@ def test_cat_ring_edges_and_legs_are_sequenced_per_cat_node(legs_first: bool) ->
     assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()
 
 
+@pytest.mark.parametrize("kind", ["single", "cat"])
+def test_resolving_a_sequenced_import_rebuilds_all_times(kind: Literal["single", "cat"]) -> None:
+    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla=kind)
+    scheduler = ir.make_scheduler()
+    assert scheduler.solve_schedule()
+    original = scheduler.timeline
+    scheduler.sequence_entanglement(ir.mpp_legs.values(), prepare_earlier=True)
+    assert scheduler.timeline != original
+
+    assert scheduler.solve_schedule()
+    assert scheduler.timeline == original
+    scheduler.validate_schedule()
+    ir.to_pattern(scheduler)
+
+
 def test_cat_ring_feedforward_orders_only_the_measurements_it_corrects() -> None:
     ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
     ring = ir.mpp_cat_rings[0]

@@ -17,11 +17,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import stim
 
-from graphqomb.stim_glue._parse import iter_instructions
+from graphqomb.stim_glue._parse import iter_instructions, remap_qubit_target
 from graphqomb.stim_glue._t_gates import T_ANGLES
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ class RoundRewriteResult:
     did not fit the local algebra. Coordinates are never used as role labels.
     ``eliminated_probes`` counts lifetimes, not distinct physical qubit IDs.
     ``rewritten_rounds`` counts measurement-delimited windows, not inferred
-    QEC rounds. Resets, TICKs, and record annotations do not split a window.
+    QEC rounds. Each window ends with a group of single-qubit readouts.
     """
 
     circuit: stim.Circuit
@@ -106,14 +106,21 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
     """Replace closed extraction layers with successive data MPPs.
 
     Each probe must have an explicit reset, a final single-qubit measurement,
-    and no subsequent quantum use before another reset (or circuit end).
+    and no subsequent quantum use before another reset (or circuit end). A
+    qubit that shares no gate with another qubit after its last reset in the
+    window is not a candidate: its reset and its readout are retained like
+    those of a data qubit.
     Within a candidate layer, its interactions must share one control axis,
     its prepared/readout axes must match and be transverse to that control,
     and the collected data products must form a commuting Hermitian layer
     without a residual inter-probe phase. Data Clifford gates and preparation
-    operations are retained. Failed factorizations leave the entire block
-    unchanged. This default rule uses no runtime channel comparison or
-    flow-generator check.
+    operations are retained. A rejected readout layer is retried with its
+    leading readout instructions: those before the first candidate that
+    shares a gate with an earlier candidate of the layer, then the first
+    instruction alone. This keeps the products when data qubits prepared in
+    the same window are read after the probes. If no group is accepted, the
+    entire block is unchanged. This default rule uses no runtime channel
+    comparison or flow-generator check.
 
     The resulting instrument on all remaining wires and the complete record
     vector are preserved for arbitrary block input. Only closed probe outputs
@@ -140,19 +147,18 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
     interacting_probes : bool, optional
         Also rewrite windows whose probes interact with each other or change
         their control axis, such as superdense extraction with a Bell pair per
-        plaquette. A window rejected by the default rule is then analyzed
-        together with the directly following single-qubit readouts. Each probe
-        record must measure a Pauli product of the window input, and the
-        remaining action must be the retained data operations followed by
-        Pauli gates controlled by the probe records. The rewrite is emitted
+        plaquette. Both rules analyze a complete readout layer; the retry
+        with leading readouts uses the default rule only. Probes of one
+        window read in successive ticks are analyzed together first. Each
+        probe record must measure a Pauli product after the leading data
+        preparations, and the remaining action must be the retained data
+        operations followed by Pauli gates controlled by the probe records.
+        The rewrite is emitted
         only if its stabilizer flows and those of the source window generate
         the same group, so it preserves the same instrument. Probes with a
-        deterministic record are not extracted. A window that also resets
-        a data qubit is retained, because the products are emitted at the
-        window input, before that reset; the first round of a memory
-        experiment is such a window unless a boundary such as ``MPAD``
-        separates it from the data resets. Every emitted MPP keeps the tag
-        of the readout it replaces. By default False.
+        deterministic record are not extracted. Leading data resets precede
+        the rewritten products, including in the first syndrome round.
+        Every emitted MPP keeps the tag of its readout. By default False.
 
     Returns
     -------
@@ -190,7 +196,7 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
     record_map: dict[int, int] = {}
     source_count = 0
     output_count = 0
-    pending: list[tuple[stim.CircuitInstruction, int]] = []
+    pending: list[stim.CircuitInstruction] = []
     rounds = probes = 0
     eliminated: set[int] = set()
     reasons: list[str] = []
@@ -212,19 +218,19 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
         )
         output_count += count
 
-    def emit_window(window: _InteractingWindow, readout_group: Sequence[stim.CircuitInstruction], before: int) -> int:
+    def emit_window(window: _WindowRewrite, readout_group: Sequence[stim.CircuitInstruction], before: int) -> int:
         tick = stim.CircuitInstruction("TICK")
-        for old, old_before in pending[: window.prefix]:
-            emit(old, old_before)
+        for inst in window.before_products:
+            emit(inst, before)
         emit(tick, before)
-        for offset, product in zip(window.order, window.products, strict=False):
+        for offset, product in window.products:
             emit(product, before, [before + offset])
         emit(tick, before)
-        for retained in window.body:
+        for retained in window.after_products:
             emit(retained, before)
-        if window.finals:
+        if window.after_products and window.finals:
             emit(tick, before)
-        for offset, readout in zip(window.order[len(window.products) :], window.finals, strict=True):
+        for offset, readout in window.finals:
             emit(readout, before, [before + offset])
         if window.feedback:
             emit(tick, before)
@@ -238,51 +244,78 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
             before += inst.num_measurements
         return before
 
+    def closed_readouts(start: int, stop: int) -> set[int]:
+        return {q for i in range(start, stop) for q in closed.get(i, ())}
+
+    def extract_readouts(
+        prepared: set[int], start: int, stop: int, *, interacting: bool
+    ) -> tuple[_WindowRewrite | None, str]:
+        candidates = prepared & closed_readouts(start, stop)
+        return _rewrite_window(pending, instructions[start:stop], candidates, width, interacting_probes=interacting)
+
     index = 0
     while index < len(instructions):
         inst = instructions[index]
         count = inst.num_measurements
         if inst.name in _MEASUREMENTS:
-            rewritten, removed, reason = _extract_layer(pending, inst, source_count, closed[index], width)
-            if rewritten is None and interacting_probes:
-                stop = _readout_group_end(instructions, index)
-                group_closed = {q for i in range(index, stop) for q in closed.get(i, ())}
-                window, window_reason = _extract_interacting_window(
-                    [old for old, _ in pending], instructions[index:stop], group_closed
-                )
+            layer = _readout_group_end(instructions, index)
+            # Without a prepared probe the window is copied, and nothing looks ahead of its layer.
+            prepared = _prepared_probes(pending)
+            groups = [layer] if prepared else []
+            if prepared and interacting_probes:
+                extended = _readout_group_end(instructions, layer - 1, across_ticks=True)
+                if extended > layer:
+                    # Probes of one window can be read in successive ticks.
+                    # Analyze them together first: a layer accepted on its own
+                    # would leave the probes of the later ticks in gate form.
+                    # Later data readouts alone can only help a rejected layer.
+                    groups.insert(0 if prepared & closed_readouts(layer, extended) else 1, extended)
+            window, reason = None, ""
+            stop = layer
+            for end in groups:
+                window, detail = extract_readouts(prepared, index, end, interacting=interacting_probes)
+                # Report the reason of the group across ticks, if it has one.
+                reason = (detail or reason) if end > layer else (reason or detail)
                 if window is not None:
-                    source_count = emit_window(window, instructions[index:stop], source_count)
-                    rounds += 1
-                    probes += len(window.removed)
-                    eliminated.update(window.removed)
-                    pending.clear()
-                    index = stop
-                    continue
-                reason = window_reason or reason
-            if rewritten is None:
-                for old, before in pending:
-                    emit(old, before)
-                emit(inst, source_count)
+                    stop = end
+                    break
+            # A data qubit reset in the window and read in the layer is a
+            # candidate too. Retry the independent-probe rule with the leading
+            # readouts of the layer; the flow analysis would turn the probes
+            # left out of such a group into data of a partial rewrite.
+            if window is None:
+                for shorter in _leading_readout_ends(pending, prepared, index, layer, closed):
+                    window, _ = extract_readouts(prepared, index, shorter, interacting=False)
+                    if window is not None:
+                        stop = shorter
+                        break
+            if window is None:
+                for old in pending:
+                    emit(old, source_count)
+                for readout in instructions[index:stop]:
+                    emit(readout, source_count)
+                    source_count += readout.num_measurements
                 if reason:
                     reasons.append(reason)
             else:
-                for new, before, origins in rewritten:
-                    emit(new, before, origins)
+                source_count = emit_window(window, instructions[index:stop], source_count)
                 rounds += 1
-                probes += len(removed)
-                eliminated.update(removed)
+                probes += len(window.removed)
+                eliminated.update(window.removed)
             pending.clear()
-        elif count or inst.name in {"MR", "MRX", "MRY"} or inst.tag in T_ANGLES:
-            for old, before in pending:
-                emit(old, before)
+            index = stop
+            continue
+        if count or inst.name in {"MR", "MRX", "MRY", "MPAD"} or inst.tag in T_ANGLES:
+            for old in pending:
+                emit(old, source_count)
             pending.clear()
             emit(inst, source_count)
         else:
-            pending.append((inst, source_count))
+            pending.append(inst)
         source_count += count
         index += 1
-    for inst, before in pending:
-        emit(inst, before)
+    for inst in pending:
+        emit(inst, source_count)
     output = _remove_unused_probe_coordinates(output, eliminated)
     return RoundRewriteResult(output, tuple(record_map[i] for i in range(source_count)), rounds, probes, tuple(reasons))
 
@@ -305,20 +338,50 @@ def _refresh_support(
             probes.discard(probe)
 
 
-def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements, too-many-locals, too-many-return-statements]
-    pending: list[tuple[stim.CircuitInstruction, int]],
-    readout: stim.CircuitInstruction,
-    source_count: int,
-    closed: set[int],
+class _Readout(NamedTuple):
+    """One measurement record in source order."""
+
+    qubit: int
+    axis: str
+    inverted: bool
+    tag: str
+
+    def instruction(self) -> stim.CircuitInstruction:
+        target = stim.target_inv(self.qubit) if self.inverted else stim.GateTarget(self.qubit)
+        return stim.CircuitInstruction(_READOUT_NAMES[self.axis], [target], tag=self.tag)
+
+
+def _rewrite_window(
+    pending: Sequence[stim.CircuitInstruction],
+    group: Sequence[stim.CircuitInstruction],
+    candidates: set[int],
     width: int,
-) -> tuple[list[tuple[stim.CircuitInstruction, int, list[int] | None]] | None, set[int], str]:
-    resets = {t.value for inst, _ in pending if inst.name in _RESETS for t in inst.targets_copy()}
-    measured = [t.value for t in readout.targets_copy()]
-    candidates = resets & set(measured) & closed
+    *,
+    interacting_probes: bool,
+) -> tuple[_WindowRewrite | None, str]:
     if not candidates:
-        return None, set(), ""
-    if len(set(measured)) != len(measured):
-        return None, set(), "repeated readout target"
+        return None, ""
+    measured = [
+        _Readout(t.value, _MEASUREMENTS[inst.name], t.is_inverted_result_target, inst.tag)
+        for inst in group
+        if inst.name in _MEASUREMENTS
+        for t in inst.targets_copy()
+    ]
+    if len({readout.qubit for readout in measured}) != len(measured):
+        return None, "repeated readout target"
+    window, reason = _extract_layer(pending, measured, candidates, width)
+    if window is None and interacting_probes:
+        interacting, detail = _extract_interacting_window(pending, measured, candidates)
+        return interacting, detail or reason
+    return window, reason
+
+
+def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements, too-many-locals, too-many-return-statements]
+    pending: Sequence[stim.CircuitInstruction],
+    measured: Sequence[_Readout],
+    candidates: set[int],
+    width: int,
+) -> tuple[_WindowRewrite | None, str]:
     # U = L_A (product_a controlled(P_a)) V_D. Reordering different
     # controls produces CZ phases on A; retain these symbolically until the
     # complete layer has been collected. No state of D enters this identity.
@@ -334,36 +397,36 @@ def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-ma
     # number of probes in the layer.
     support_index: dict[int, set[int]] = {}
     phases: set[tuple[int, int]] = set()
-    result: list[tuple[stim.CircuitInstruction, int, list[int] | None]] = []
+    body: list[stim.CircuitInstruction] = []
     touched: set[int] = set()
-    for inst, before in pending:
+    for inst in pending:
         name = inst.name
         targets = inst.targets_copy()
         if name in _METADATA:
             if name == "OBSERVABLE_INCLUDE" and any(not t.is_measurement_record_target for t in targets):
-                return None, set(), "Pauli-target observable boundary"
-            result.append((inst, before, None))
+                return None, "Pauli-target observable boundary"
+            body.append(inst)
             continue
         if any(not t.is_qubit_target for t in targets):
-            return None, set(), "classical control or Pauli-product gate inside layer"
+            return None, "classical control or Pauli-product gate inside layer"
         if name in _RESETS:
             keep = []
             for target in targets:
                 q = target.value
                 if q in touched:
-                    return None, set(), "reset after a quantum operation inside layer"
+                    return None, "reset after a quantum operation inside layer"
                 if q in candidates:
                     if q in prepared:
-                        return None, set(), "multiple probe resets inside layer"
+                        return None, "multiple probe resets inside layer"
                     prepared[q] = _RESETS[name]
                 else:
                     keep.append(target)
             if keep:
-                result.append((stim.CircuitInstruction(name, keep, tag=inst.tag), before, None))
+                body.append(stim.CircuitInstruction(name, keep, tag=inst.tag))
             continue
         data = stim.gate_data(name)
         if not data.is_unitary or data.takes_pauli_targets:
-            return None, set(), "operation outside controlled-Pauli layer"
+            return None, "operation outside controlled-Pauli layer"
         arity = 1 if data.is_single_qubit_gate else 2
         for start in range(0, len(targets), arity):
             group = targets[start : start + arity]
@@ -377,25 +440,25 @@ def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-ma
                 for a in affected:
                     products[a] = products[a].after(_gate_tableau(name), targets=qubits)
                     _refresh_support(support_index, products[a], a, qubits)
-                result.append((stim.CircuitInstruction(name, group, tag=inst.tag), before, None))
+                body.append(stim.CircuitInstruction(name, group, tag=inst.tag))
             elif len(anc) > 1:
-                return None, set(), "interaction between probe candidates"
+                return None, "interaction between probe candidates"
             else:
                 a = next(iter(anc))
                 if a not in prepared:
-                    return None, set(), "probe used before reset"
+                    return None, "probe used before reset"
                 if arity == 1:
                     local[a] = local[a].then(_gate_tableau(name))
                     continue
                 if name not in {"CX", "CY", "CZ"}:
-                    return None, set(), "unsupported probe interaction"
+                    return None, "unsupported probe interaction"
                 control_axis, data_axis = ("Z", name[-1]) if qubits[0] == a else (name[-1], "Z")
                 pulled = local[a].inverse()(stim.PauliString(control_axis))
                 if a in pointer and pointer[a] != pulled:
-                    return None, set(), "probe control axis changes during extraction"
+                    return None, "probe control axis changes during extraction"
                 pointer[a] = pulled
                 if pulled.commutes(stim.PauliString(prepared[a])):
-                    return None, set(), "probe preparation not transverse to control"
+                    return None, "probe preparation not transverse to control"
                 d = qubits[1] if qubits[0] == a else qubits[0]
                 if d not in contacts[a]:
                     contacts[a].append(d)
@@ -408,61 +471,42 @@ def _extract_layer(  # ruff: ignore[complex-structure, too-many-branches, too-ma
                 products[a] = factor * products[a]
                 _refresh_support(support_index, products[a], a, (d,))
     if phases:
-        return None, set(), "residual phase between probes"
-    ordered = sorted(candidates)
-    for a in ordered:
+        return None, "residual phase between probes"
+    measurements = []
+    finals = []
+    for offset, readout in enumerate(measured):
+        a = readout.qubit
+        if a not in candidates:
+            finals.append((offset, readout.instruction()))
+            continue
         product = products[a]
         if a not in pointer or product.weight == 0 or product.sign not in {1, -1}:
-            return None, set(), "probe has trivial or non-Hermitian data product"
+            return None, "probe has trivial or non-Hermitian data product"
         # Disjoint products commute trivially; compare only against earlier probes sharing support.
         overlapping: set[int] = set()
         for q in product.pauli_indices():
             overlapping |= support_index.get(q, set())
         if any(b < a and not product.commutes(products[b]) for b in overlapping):
-            return None, set(), "noncommuting final data products"
-        pulled = local[a].inverse()(stim.PauliString(_MEASUREMENTS[readout.name]))
+            return None, "noncommuting final data products"
+        pulled = local[a].inverse()(stim.PauliString(readout.axis))
         positive = stim.PauliString(prepared[a])
         if pulled[0] != positive[0]:
-            return None, set(), "residual probe phase requires a quantum correction"
-        if pulled.sign == -1:
-            products[a] *= -1
-    # All probe projections precede data readout, even if Stim lists the data
-    # first in a mixed readout instruction. Permute record references globally.
-    result.append((stim.CircuitInstruction("TICK"), source_count, None))
-    for index, target in enumerate(readout.targets_copy()):
-        a = target.value
-        if a not in candidates:
-            continue
-        p = products[a]
-        negative = (p.sign == -1) ^ target.is_inverted_result_target
-        mpp_targets = _product_targets(p, contacts[a], negative=negative)
-        result.append(
-            (stim.CircuitInstruction("MPP", mpp_targets, tag=readout.tag), source_count, [source_count + index])
-        )
-    result.append((stim.CircuitInstruction("TICK"), source_count, None))
-    for index, target in enumerate(readout.targets_copy()):
-        if target.value not in candidates:
-            result.append(
-                (stim.CircuitInstruction(readout.name, [target], tag=readout.tag), source_count, [source_count + index])
-            )
-    return result, candidates, ""
+            return None, "residual probe phase requires a quantum correction"
+        negative = (product.sign == -1) ^ (pulled.sign == -1) ^ readout.inverted
+        targets = _product_targets(product, contacts[a], negative=negative)
+        measurements.append((offset, stim.CircuitInstruction("MPP", targets, tag=readout.tag)))
+    return _WindowRewrite(body, measurements, (), finals, (), frozenset(candidates)), ""
 
 
 @dataclass(frozen=True)
-class _InteractingWindow:
-    """Rewrite of one window whose probes interact; see `_extract_interacting_window`.
+class _WindowRewrite:
+    """Operations in execution order, with the source record offset of every measurement."""
 
-    ``order`` lists the source-local record offsets in emitted order, first
-    the extracted products and then the retained readouts. Feedback lookbacks
-    count back from the last emitted record of the window.
-    """
-
-    prefix: int
-    products: tuple[stim.CircuitInstruction, ...]
-    body: tuple[stim.CircuitInstruction, ...]
-    finals: tuple[stim.CircuitInstruction, ...]
-    feedback: tuple[stim.CircuitInstruction, ...]
-    order: tuple[int, ...]
+    before_products: Sequence[stim.CircuitInstruction]
+    products: Sequence[tuple[int, stim.CircuitInstruction]]
+    after_products: Sequence[stim.CircuitInstruction]
+    finals: Sequence[tuple[int, stim.CircuitInstruction]]
+    feedback: Sequence[stim.CircuitInstruction]
     removed: frozenset[int]
 
 
@@ -502,8 +546,12 @@ class _Gf2Span:
         return vector
 
 
-def _readout_group_end(instructions: Sequence[stim.CircuitInstruction], index: int) -> int:
+def _readout_group_end(
+    instructions: Sequence[stim.CircuitInstruction], index: int, *, across_ticks: bool = False
+) -> int:
     """Find the end of the single-qubit readouts starting at ``index``, allowing annotations between them.
+
+    A ``TICK`` ends the group unless ``across_ticks`` is set.
 
     Returns
     -------
@@ -515,9 +563,89 @@ def _readout_group_end(instructions: Sequence[stim.CircuitInstruction], index: i
         name = instructions[position].name
         if name in _MEASUREMENTS:
             stop = position + 1
-        elif name not in _METADATA:
+        elif (
+            name not in _METADATA
+            or (name == "TICK" and not across_ticks)
+            or (
+                name == "OBSERVABLE_INCLUDE"
+                and any(not t.is_measurement_record_target for t in instructions[position].targets_copy())
+            )
+        ):
             break
     return stop
+
+
+def _prepared_probes(pending: Sequence[stim.CircuitInstruction]) -> set[int]:
+    """Find the qubits that a window resets and then couples to another qubit.
+
+    Only these can be probes. A qubit that meets single-qubit gates alone
+    after its last reset has no data product: it is a prepared wire like a
+    data qubit, and the window keeps its reset and its readout. A gate before
+    that reset belongs to an earlier lifetime, and a gate controlled by a
+    measurement record or a sweep bit couples its target to no qubit.
+
+    Returns
+    -------
+    set[int]
+        Qubits that share a two-qubit gate with another qubit after their
+        last reset in the window.
+    """
+    coupled: set[int] = set()
+    prepared: set[int] = set()
+    for inst in pending:
+        if inst.name in _RESETS:
+            qubits = {target.value for target in inst.targets_copy()}
+            prepared |= qubits
+            coupled -= qubits
+        elif stim.gate_data(inst.name).is_two_qubit_gate:
+            targets = inst.targets_copy()
+            for first, second in zip(targets[::2], targets[1::2], strict=True):
+                if first.is_qubit_target and second.is_qubit_target:
+                    coupled.update((first.value, second.value))
+    return prepared & coupled
+
+
+def _leading_readout_ends(
+    pending: Sequence[stim.CircuitInstruction],
+    prepared: set[int],
+    start: int,
+    stop: int,
+    closed: Mapping[int, set[int]],
+) -> list[int]:
+    """List the shorter readout groups to try when the layer ``[start, stop)`` is rejected.
+
+    A data qubit that is reset in the window and read in the layer is a probe
+    candidate, although the probes act on it. The first group ends before the
+    first readout instruction with a candidate that shares a gate with a
+    candidate read up to that instruction. The second group is the first
+    readout instruction alone. The number of retries is therefore independent
+    of the number of readout instructions.
+
+    Returns
+    -------
+    list[int]
+        Group ends in decreasing order, each before ``stop``.
+    """
+    candidates = {position: prepared & closed[position] for position in range(start, stop) if position in closed}
+    partners: dict[int, set[int]] = {q: set() for group in candidates.values() for q in group}
+    if not partners:
+        return []
+    for inst in pending:
+        if not stim.gate_data(inst.name).is_two_qubit_gate:
+            continue
+        targets = inst.targets_copy()
+        for first, second in zip(targets[::2], targets[1::2], strict=True):
+            if first.is_qubit_target and second.is_qubit_target and {first.value, second.value} <= partners.keys():
+                partners[first.value].add(second.value)
+                partners[second.value].add(first.value)
+    independent = start
+    read: set[int] = set()
+    for position, group in candidates.items():
+        read |= group
+        if any(partners[q] & read for q in group):
+            break
+        independent = position + 1
+    return [end for end in dict.fromkeys((independent, start + 1)) if start < end < stop]
 
 
 def _pauli_bits(pauli: stim.PauliString) -> int:
@@ -584,10 +712,7 @@ def _window_suffix_start(pending: Sequence[stim.CircuitInstruction]) -> int:
 
 
 def _local_instruction(inst: stim.CircuitInstruction, local: Mapping[int, int]) -> stim.CircuitInstruction:
-    targets = [
-        stim.target_inv(local[t.value]) if t.is_inverted_result_target else stim.GateTarget(local[t.value])
-        for t in inst.targets_copy()
-    ]
+    targets = [remap_qubit_target(target, local) for target in inst.targets_copy()]
     return stim.CircuitInstruction(inst.name, targets, inst.gate_args_copy())
 
 
@@ -664,15 +789,15 @@ def _first_probe_contacts(
 
 def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements, too-many-locals, too-many-return-statements]
     pending: Sequence[stim.CircuitInstruction],
-    readout_group: Sequence[stim.CircuitInstruction],
+    measured: Sequence[_Readout],
     closed: set[int],
-) -> tuple[_InteractingWindow | None, str]:
+) -> tuple[_WindowRewrite | None, str]:
     r"""Rewrite a window with interacting probes as MPPs plus Pauli feedback.
 
     Let the window act on its non-probe wires as the instrument
     :math:`\{K_m\}`. The accepted form is
     :math:`K_m \propto B(m)\,V\,\prod_a (I + (-1)^{m_a} P_a)/2`, where the
-    :math:`P_a` are commuting Pauli products of the window input, :math:`V` is
+    :math:`P_a` are commuting Pauli products after the leading data preparations, :math:`V` is
     the retained non-probe part of the window, and :math:`B(m)` is a Pauli
     operator linear in the probe records. The products are read from the
     stabilizer flows that map an input Pauli to a single probe record, and
@@ -683,34 +808,47 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
 
     Returns
     -------
-    tuple[_InteractingWindow | None, str]
+    tuple[_WindowRewrite | None, str]
         The rewrite, or None with the reason for retaining the window.
     """
     start = _window_suffix_start(pending)
     suffix = pending[start:]
-    readouts = [inst for inst in readout_group if inst.name in _MEASUREMENTS]
-    for inst in (*suffix, *readout_group):
+    for inst in suffix:
         if inst.name == "OBSERVABLE_INCLUDE" and any(not t.is_measurement_record_target for t in inst.targets_copy()):
             return None, "Pauli-target observable boundary"
     reset_qubits = {t.value for inst in suffix if inst.name in _RESETS for t in inst.targets_copy()}
-    # (qubit, axis, inverted, tag of the readout instruction) per source record of the group.
-    measured = [
-        (t.value, _MEASUREMENTS[inst.name], t.is_inverted_result_target, inst.tag)
-        for inst in readouts
-        for t in inst.targets_copy()
-    ]
-    measured_qubits = [qubit for qubit, *_ in measured]
-    probes = frozenset(reset_qubits & set(measured_qubits) & closed)
+    probes = frozenset(reset_qubits & closed)
     if not probes:
         return None, ""
-    if len(set(measured_qubits)) != len(measured_qubits):
-        return None, "repeated readout target"
+
+    # Factor leading data preparations out of the instrument. Probe resets
+    # stay in the flow comparison, including ones sharing a Stim instruction
+    # with data resets. No reset moves past a quantum gate.
+    prefix = list(pending[:start])
+    probe_resets = []
+    first_gate = 0
+    while first_gate < len(suffix):
+        inst = suffix[first_gate]
+        if inst.name in _RESETS:
+            retained = _without_probes(inst, probes)
+            if retained is not None:
+                prefix.append(retained)
+            targets = [t for t in inst.targets_copy() if t.value in probes]
+            if targets:
+                probe_resets.append(stim.CircuitInstruction(inst.name, targets, tag=inst.tag))
+        elif inst.name in _METADATA:
+            prefix.append(inst)
+        else:
+            break
+        first_gate += 1
+    suffix = [*probe_resets, *suffix[first_gate:]]
+    readouts = [readout.instruction() for readout in measured]
     operations = [inst for inst in suffix if inst.name not in _METADATA]
     qubits = sorted({q for inst in (*operations, *readouts) for q in _referenced_qubits(inst)})
     local = {qubit: position for position, qubit in enumerate(qubits)}
     width = len(qubits)
     record_count = len(measured)
-    probe_offsets = [offset for offset, (qubit, *_) in enumerate(measured) if qubit in probes]
+    probe_offsets = [offset for offset, readout in enumerate(measured) if readout.qubit in probes]
     contacts = _first_probe_contacts(operations, probes, local)
 
     # Both circuits end by resetting the probes, whose outputs are discarded.
@@ -736,7 +874,7 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
     for position, flow in enumerate(source_flows):
         key = _pauli_bits(flow.output_copy()) << out_shift | record_bits(flow) << record_shift
         by_output_and_record.add(key, 1 << position)
-    products: list[stim.CircuitInstruction] = []
+    products: list[tuple[int, stim.CircuitInstruction]] = []
     for offset in probe_offsets:
         combination = by_output_and_record.solve(1 << (record_shift + offset))
         flow = None if combination is None else _combine_flows(source_flows, combination)
@@ -750,47 +888,25 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
         # The flow sign already includes an inverted readout target.
         targets = _product_targets(product, contacts, negative=_flow_is_negative(flow), qubits=qubits)
         # The product keeps the tag of the readout it replaces, as in `_extract_layer`.
-        products.append(stim.CircuitInstruction("MPP", targets, tag=measured[offset][3]))
+        products.append((offset, stim.CircuitInstruction("MPP", targets, tag=measured[offset].tag)))
 
     body: list[stim.CircuitInstruction] = []
     for inst in suffix:
         retained = inst if inst.name in _METADATA else _without_probes(inst, probes)
         if retained is not None:
             body.append(retained)
-    finals = [
-        stim.CircuitInstruction(
-            _READOUT_NAMES[axis], [stim.target_inv(qubit) if inverted else stim.GateTarget(qubit)], tag=tag
-        )
-        for qubit, axis, inverted, tag in measured
-        if qubit not in probes
-    ]
-    order = (*probe_offsets, *(offset for offset, (qubit, *_) in enumerate(measured) if qubit not in probes))
+    finals = [(i, r.instruction()) for i, r in enumerate(measured) if r.qubit not in probes]
+    order = [offset for offset, _ in (*products, *finals)]
     emitted_of = {offset: emitted for emitted, offset in enumerate(order)}
 
-    def candidate(feedback: Sequence[stim.CircuitInstruction]) -> stim.Circuit:
-        result = stim.Circuit()
-        for inst in (*products, *(inst for inst in body if inst.name not in _METADATA), *finals):
-            targets = [
-                stim.target_pauli(
-                    local[t.value],
-                    "_XYZ"[1 if t.is_x_target else 2 if t.is_y_target else 3],
-                    invert=t.is_inverted_result_target,
-                )
-                if t.is_x_target or t.is_y_target or t.is_z_target
-                else t
-                if t.is_combiner
-                else stim.target_inv(local[t.value])
-                if t.is_inverted_result_target
-                else stim.GateTarget(local[t.value])
-                for t in inst.targets_copy()
-            ]
-            result.append(inst.name, targets, inst.gate_args_copy())
-        for inst in feedback:
-            targets = [
-                t if t.is_measurement_record_target else stim.GateTarget(local[t.value]) for t in inst.targets_copy()
-            ]
-            result.append(inst.name, targets)
-        return result + tail
+    base = stim.Circuit()
+    for _, product in products:
+        base.append(_local_instruction(product, local))
+    for inst in body:
+        if inst.name not in _METADATA:
+            base.append(_local_instruction(inst, local))
+    for _, readout in finals:
+        base.append(_local_instruction(readout, local))
 
     # Byproduct: record and sign terms by which the source flows differ from
     # those of the measurements alone, modulo the deterministic record
@@ -805,7 +921,7 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
         if relation is not None:
             relations.add(record_bits(relation) | _flow_is_negative(relation) << record_count, 0)
     system: dict[int, tuple[int, int]] = {}
-    for flow in candidate(()).flow_generators():
+    for flow in (base + tail).flow_generators():
         output_bits = _pauli_bits(flow.output_copy())
         combination = by_input_and_output.solve(_pauli_bits(flow.input_copy()) | output_bits << out_shift)
         if combination is None:
@@ -842,7 +958,7 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
             continue
         # The last entry is the record-independent part, left by inverted readouts.
         constant = offset == record_count
-        if not constant and measured[offset][0] not in probes:
+        if not constant and measured[offset].qubit not in probes:
             return None, "Pauli byproduct controlled by a retained readout"
         for gates, shift in ((("X", "CX"), 0), (("Z", "CZ"), 1)):
             targets = [qubits[q] for q in range(width) if byproduct >> (2 * q + shift) & 1]
@@ -856,7 +972,9 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
                     stim.CircuitInstruction(gates[1], [t for q in targets for t in (control, stim.GateTarget(q))])
                 )
 
-    rewritten = candidate(feedback)
+    for inst in feedback:
+        base.append(_local_instruction(inst, local))
+    rewritten = base + tail
 
     def relabeled(flows: Sequence[stim.Flow], record_of: Mapping[int, int] | Sequence[int]) -> list[stim.Flow]:
         return [
@@ -872,7 +990,4 @@ def _extract_interacting_window(  # ruff: ignore[complex-structure, too-many-bra
         relabeled(source_flows, emitted_of)
     ):
         return None, "flow comparison rejected the rewrite"
-    return (
-        _InteractingWindow(start, tuple(products), tuple(body), tuple(finals), tuple(feedback), order, probes),
-        "",
-    )
+    return _WindowRewrite(prefix, products, body, finals, feedback, probes), ""

@@ -9,10 +9,18 @@ import numpy as np
 import pytest
 import stim
 
-from graphqomb.stim_glue import rewrite_syndrome_rounds, stim_circuit_to_ir, stim_circuit_to_pattern, stim_compile
+from graphqomb.stim_glue import (
+    rewrite_syndrome_rounds,
+    round_rewriter,
+    stim_circuit_to_ir,
+    stim_circuit_to_pattern,
+    stim_compile,
+)
 from graphqomb.stim_glue._t_gates import parse_t_circuit
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from numpy.typing import NDArray
 
 
@@ -113,9 +121,9 @@ def _instruments(  # ruff: ignore[complex-structure, too-many-branches, too-many
     return result
 
 
-def _assert_instrument(text: str, data: list[int]) -> None:
+def _assert_instrument(text: str, data: list[int], *, interacting_probes: bool = False) -> None:
     source = stim.Circuit(text)
-    result = rewrite_syndrome_rounds(source)
+    result = rewrite_syndrome_rounds(source, interacting_probes=interacting_probes)
     expected = _instruments(source, source.num_qubits, data)
     actual = _instruments(result.circuit, source.num_qubits, data)
     actual = {tuple(record[i] for i in result.record_map): choi for record, choi in actual.items()}
@@ -356,6 +364,7 @@ def test_interacting_probes_are_retained_by_default() -> None:
     ("text", "data"),
     [
         (_SUPERDENSE_PAIR, [0, 1]),
+        (_SUPERDENSE_PAIR.replace("M 3\nMX 2", "M 3\nTICK\nMX 2"), [0, 1]),
         (_SUPERDENSE_PLAQUETTE, [0, 1, 2, 3]),
         ("RX 2\nR 3\nCX 2 3\nCX 2 0 3 1\nCX 0 2 1 3\nCX 2 3\nM 3\nMX 2", [0, 1]),  # X products collected first
         ("H 0\nCX 0 2\n" + _SUPERDENSE_PAIR, [0, 1]),  # probe reused after an earlier lifetime
@@ -365,6 +374,232 @@ def test_interacting_probes_are_retained_by_default() -> None:
 )
 def test_interacting_probes_preserve_arbitrary_input_instrument(text: str, data: list[int]) -> None:
     _assert_interacting_instrument(text, data)
+
+
+@pytest.mark.parametrize("interacting_probes", [False, True])
+def test_tagged_readouts_build_the_same_cat_rings_as_a_single_instruction(interacting_probes: bool) -> None:
+    body = "R 6 7\nCX 0 6 1 6 2 6 3 7 4 7 5 7\n"
+    grouped = rewrite_syndrome_rounds(stim.Circuit(body + "M 6 7"), interacting_probes=interacting_probes)
+    tagged = rewrite_syndrome_rounds(
+        stim.Circuit(body + "M[a] 6\nDETECTOR[first] rec[-1]\nM[b] 7"), interacting_probes=interacting_probes
+    )
+    assert [str(inst) for inst in tagged.circuit if inst.name == "MPP"] == ["MPP[a] Z0*Z1*Z2", "MPP[b] Z3*Z4*Z5"]
+    assert "DETECTOR[first] rec[-2]" in str(tagged.circuit)
+    assert grouped.record_map == tagged.record_map == (0, 1)
+    rings = stim_circuit_to_ir(tagged.circuit, mpp_ancilla="cat").mpp_cat_rings
+    assert set(rings) == {0, 1}
+    assert rings == stim_circuit_to_ir(grouped.circuit, mpp_ancilla="cat").mpp_cat_rings
+
+
+@pytest.mark.parametrize("interacting_probes", [False, True])
+@pytest.mark.parametrize(
+    ("syndrome_readout", "products"),
+    [
+        ("M 3 4", ["MPP Z0*Z1 Z1*Z2"]),
+        ("M[a] 3\nM[b] 4", ["MPP[a] Z0*Z1", "MPP[b] Z1*Z2"]),
+    ],
+)
+def test_data_readout_in_the_syndrome_layer_keeps_the_products(
+    syndrome_readout: str, products: list[str], interacting_probes: bool
+) -> None:
+    # One round without a TICK: the data qubits are reset in the same window and read in the same layer.
+    text = (
+        "R 0 1 2 3 4\nCX 0 3 1 4\nCX 1 3 2 4\n"
+        + syndrome_readout
+        + "\nDETECTOR[s0] rec[-2]\nDETECTOR[s1] rec[-1]\nM 0 1 2\nDETECTOR[final] rec[-4] rec[-2] rec[-1]"
+    )
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=interacting_probes)
+    assert result.eliminated_probes == 2
+    assert result.retained_reasons == ()
+    assert result.record_map == (0, 1, 2, 3, 4)
+    assert [str(inst) for inst in result.circuit if inst.name == "MPP"] == products
+    assert [str(inst) for inst in result.circuit if inst.name in {"R", "M"}] == ["R 0 1 2", "M 0 1 2"]
+    assert [str(inst) for inst in result.circuit if inst.name == "DETECTOR"] == [
+        "DETECTOR[s0] rec[-2]",
+        "DETECTOR[s1] rec[-1]",
+        "DETECTOR[final] rec[-4] rec[-2] rec[-1]",
+    ]
+    assert not np.asarray(result.circuit.compile_detector_sampler(seed=5).sample(32)).any()
+    _assert_instrument(text, [0, 1, 2], interacting_probes=interacting_probes)
+
+
+@pytest.mark.parametrize("interacting_probes", [False, True])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "R 4\nRX 5\nCX 0 4\nCX 5 4\nCX 1 4\nCX 5 4\nM 4\nMX 5",  # a flag interacts with the probe
+        "R 4\nRX 5\nCX 0 4\nCX 1 4\nCZ 5 1\nS 5\nM 4\nMX 5",  # the second probe leaves a phase on the data
+    ],
+)
+def test_first_readout_instruction_is_extracted_from_a_rejected_layer(text: str, interacting_probes: bool) -> None:
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=interacting_probes)
+    assert result.eliminated_probes == 1
+    assert result.retained_reasons == ()
+    assert [str(inst) for inst in result.circuit if inst.name in {"MPP", "MX"}] == ["MPP Z0*Z1", "MX 5"]
+    _assert_instrument(text, [0, 1], interacting_probes=interacting_probes)
+
+
+@pytest.mark.parametrize("interacting_probes", [False, True])
+@pytest.mark.parametrize(
+    ("readouts", "record_map"),
+    [
+        ("M 6 7\nM[reference] 8", (0, 1, 2)),
+        ("M[a] 6\nM[b] 7\nM[reference] 8", (0, 1, 2)),
+        ("M[a] 6\nM[reference] 8\nM[b] 7", (0, 2, 1)),
+        ("M[reference] 8\nM[a] 6\nM[b] 7", (2, 0, 1)),
+        ("M 6 7 8", (0, 1, 2)),
+    ],
+)
+def test_prepared_qubit_without_a_two_qubit_gate_is_not_a_candidate(
+    readouts: str, record_map: tuple[int, ...], interacting_probes: bool
+) -> None:
+    # Qubit 8 is a reference: it is reset and read, but no gate couples it to another qubit.
+    source = stim.Circuit("R 6 7 8\nCX 0 6 1 6 2 6 3 7 4 7 5 7\n" + readouts)
+    result = rewrite_syndrome_rounds(source, interacting_probes=interacting_probes)
+    assert result.eliminated_probes == 2
+    assert result.retained_reasons == ()
+    assert result.record_map == record_map
+    products = [product for inst in result.circuit if inst.name == "MPP" for product in str(inst).split()[1:]]
+    assert products == ["Z0*Z1*Z2", "Z3*Z4*Z5"]
+    reference = "M 8" if readouts == "M 6 7 8" else "M[reference] 8"
+    assert [str(inst) for inst in result.circuit if inst.name in {"R", "M"}] == ["R 8", reference]
+    assert len(stim_circuit_to_ir(result.circuit, mpp_ancilla="cat").mpp_cat_rings) == 2
+
+
+@pytest.mark.parametrize("interacting_probes", [False, True])
+@pytest.mark.parametrize("readouts", ["M[a] 4\nM[b] 5\nM[reference] 6", "M[reference] 6\nM[a] 4\nM[b] 5", "M 4 5 6"])
+def test_reference_readout_with_a_random_record_keeps_the_instrument(readouts: str, interacting_probes: bool) -> None:
+    text = "R 4 5 6\nH 6\nCX 0 4 1 4 2 5 3 5\n" + readouts
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=interacting_probes)
+    assert result.eliminated_probes == 2
+    _assert_instrument(text, [0, 1, 2, 3], interacting_probes=interacting_probes)
+
+
+@pytest.mark.parametrize(
+    "earlier_use",
+    [
+        "M 9\nCX rec[-1] 8\n",  # a Pauli gate controlled by a record
+        "CX 9 8\n",  # a gate of the lifetime that the reset ends
+    ],
+)
+@pytest.mark.parametrize("readouts", ["M 6 7\nM[reference] 8", "M[reference] 8\nM[a] 6\nM[b] 7", "M 6 7 8"])
+def test_use_of_a_reference_qubit_before_its_reset_does_not_make_it_a_candidate(
+    earlier_use: str, readouts: str
+) -> None:
+    # Qubit 8 shares no gate with another qubit after its reset.
+    source = stim.Circuit(earlier_use + "R 6 7 8\nCX 0 6 1 6 2 6 3 7 4 7 5 7\n" + readouts)
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    assert result.eliminated_probes == 2
+    assert result.retained_reasons == ()
+    products = [product for inst in result.circuit if inst.name == "MPP" for product in str(inst).split()[1:]]
+    assert products == ["Z0*Z1*Z2", "Z3*Z4*Z5"]
+    lines = str(result.circuit).splitlines()
+    assert earlier_use.splitlines()[-1] in lines
+    reference = "M 8" if readouts == "M 6 7 8" else "M[reference] 8"
+    assert [line for line in lines if line in {"R 8", "M 8", "M[reference] 8"}] == ["R 8", reference]
+    assert len(stim_circuit_to_ir(result.circuit, mpp_ancilla="cat").mpp_cat_rings) == 2
+
+
+@pytest.mark.parametrize("earlier_use", ["M 6\nCX rec[-1] 5\n", "CX 6 5\n"])
+@pytest.mark.parametrize("readouts", ["M[a] 3\nM[b] 4\nM[reference] 5", "M[reference] 5\nM[a] 3\nM[b] 4", "M 3 4 5"])
+def test_reference_qubit_used_before_its_reset_keeps_the_instrument(earlier_use: str, readouts: str) -> None:
+    text = earlier_use + "R 3 4 5\nH 5\nCX 0 3 1 3 1 4 2 4\n" + readouts
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=True)
+    assert result.eliminated_probes == 2
+    _assert_instrument(text, [0, 1, 2, 6], interacting_probes=True)
+
+
+def test_qubit_coupled_only_before_its_last_reset_is_not_a_candidate() -> None:
+    # Qubit 3 is reset twice in the window: it shares a gate in its first lifetime only.
+    text = "R 3\nCX 0 3\nR 2 3\nCX 0 2 1 2\nM 2 3"
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=True)
+    assert result.eliminated_probes == 1
+    assert [str(inst) for inst in result.circuit if inst.name in {"MPP", "M"}] == ["MPP Z0*Z1", "M 3"]
+    _assert_instrument(text, [0, 1], interacting_probes=True)
+
+
+@pytest.mark.parametrize(
+    "preparation",
+    [
+        "",  # no reset precedes the readouts
+        "R 0\n",  # a prepared qubit without a gate
+        "R 0 1 2\nCX 0 1 1 2\n",  # a window with candidates precedes the first readout
+    ],
+)
+def test_readouts_separated_by_ticks_are_scanned_a_bounded_number_of_times(
+    preparation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measurements = 60
+    source = stim.Circuit(preparation + "\nTICK\n".join(f"M {qubit}" for qubit in range(measurements)))
+    scan = round_rewriter._readout_group_end
+    scanned = 0
+
+    def counting_scan(
+        instructions: Sequence[stim.CircuitInstruction], index: int, *, across_ticks: bool = False
+    ) -> int:
+        nonlocal scanned
+        stop = scan(instructions, index, across_ticks=across_ticks)
+        scanned += stop - index
+        return stop
+
+    monkeypatch.setattr(round_rewriter, "_readout_group_end", counting_scan)
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    assert result.circuit == source
+    # One scan per layer, and at most one more over the readouts that follow a window with candidates.
+    assert scanned <= 2 * len(source)
+
+
+@pytest.mark.parametrize("independent_first", [True, False])
+def test_readout_order_of_an_independent_probe_and_a_bell_pair(independent_first: bool) -> None:
+    body, pair_readouts = _SUPERDENSE_PAIR.split("M 3")
+    body += "R 5\nCX 4 5\n"
+    pair_readouts = "M[z] 3" + pair_readouts
+    readouts = ["M[independent] 5", pair_readouts]
+    if not independent_first:
+        readouts.reverse()
+    result = rewrite_syndrome_rounds(stim.Circuit(body + "\n".join(readouts)), interacting_probes=True)
+    assert result.eliminated_probes == 3
+    assert {str(inst) for inst in result.circuit if inst.name == "MPP"} == {
+        "MPP[z] Z0*Z1",
+        "MPP X0*X1",
+        "MPP[independent] Z4",
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "data", "probes"),
+    [
+        # Alone, the first layer would be rewritten with the probe of the next tick as data.
+        ("R 2 3\nCX 1 2\nCY 0 3\nCZ 0 3 3 2\nCX 2 3\nCZ 0 1\nM 2\nTICK\nM 3", [0, 1], 2),
+        # An independent probe is read one tick before a Bell pair.
+        (_SUPERDENSE_PAIR.replace("M 3\nMX 2", "R 5\nCX 4 5\nM[independent] 5\nTICK\nM 3\nMX 2"), [0, 1, 4], 3),
+    ],
+)
+def test_probes_read_in_successive_ticks_are_extracted_together(text: str, data: list[int], probes: int) -> None:
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=True)
+    assert result.eliminated_probes == probes
+    assert not any(inst.name in {"M", "MX"} for inst in result.circuit)
+    _assert_interacting_instrument(text, data)
+
+
+def test_rejected_layer_is_analyzed_with_the_data_readout_of_the_next_tick() -> None:
+    # SQRT_X on the probe leaves a diagonal action on data qubit 0, which only its readout absorbs.
+    text = "RX 2\nCX 1 2\nCZ 0 2\nSQRT_X 2\nCX 2 1 0 1\nMX 2\nTICK\nM 0"
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=True)
+    assert result.eliminated_probes == 1
+    assert [str(inst) for inst in result.circuit if inst.name in {"MPP", "M", "MX"}] == ["MPP X1*Z0", "M 0"]
+    _assert_interacting_instrument(text, [0, 1])
+
+
+@pytest.mark.parametrize("preparation", ["RX 0 1\n", "R[data] 0 1\nTICK\n"])
+def test_superdense_first_round_keeps_data_preparations(preparation: str) -> None:
+    # In the RX case Stim coalesces data 0,1 and probe 2 into a single reset.
+    text = preparation + _SUPERDENSE_PAIR
+    _assert_interacting_instrument(text, [0, 1])
+    result = rewrite_syndrome_rounds(stim.Circuit(text), interacting_probes=True)
+    assert result.circuit[:1] == stim.Circuit(preparation)[:1]
+    assert result.record_map == (0, 1)
+    assert result.eliminated_probes == 2
 
 
 def test_superdense_pair_becomes_products_with_pauli_feedback() -> None:
@@ -449,8 +684,6 @@ def test_interacting_window_keeps_the_tags_of_its_readouts() -> None:
             "RX 2\nR 3\nCX 2 3\nCX 0 2 1 3\nCX 2 0 3 1\nM 3\nMX 2",
             "probe record is not a Pauli product of the window input",
         ),
-        # Data reset in the same window: its products are not functions of the window input.
-        ("RX 0 1\n" + _SUPERDENSE_PAIR, "probe record is not a Pauli product of the window input"),
     ],
 )
 def test_interacting_probes_outside_the_accepted_form_are_retained(text: str, reason: str) -> None:

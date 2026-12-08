@@ -417,7 +417,9 @@ Chains may share edges, and together they are a partial order of the edges.
 ``sequence_entanglement`` moves an edge only where a chain requires it. Every
 other edge keeps its time slice, including one set with
 ``Scheduler.manual_schedule``, and a second call with the same chains changes
-nothing.
+nothing. A new ``solve_schedule()`` computes fresh preparation, measurement,
+and CZ times. Apply ``sequence_entanglement`` after each solve that needs
+a specific CZ order.
 
 Ordering edges costs time slices. Where a chain orders several edges of one
 time slice, that slice is split, and the other live nodes wait during the
