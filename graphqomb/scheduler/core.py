@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
-from itertools import accumulate, pairwise
+from itertools import pairwise
 from typing import TYPE_CHECKING, NamedTuple
 
 from graphqomb.feedforward import dag_from_flow
@@ -124,44 +124,6 @@ def compress_schedule(  # ruff:ignore[complex-structure, too-many-branches]
     return ScheduleTimings(compressed_prepare_time, compressed_measure_time, compressed_entangle_time)
 
 
-def _chain_slots(
-    order: Sequence[tuple[int, int]],
-    before: Mapping[tuple[int, int], AbstractSet[tuple[int, int]]],
-    entangle: Mapping[tuple[int, int], int],
-    measure: Mapping[int, int],
-    horizon: int,
-) -> dict[tuple[int, int], tuple[int, int]]:
-    r"""Place chained edges in the time slices of a schedule.
-
-    order lists the chained edges so that every edge follows the edges in
-    before of it. An edge stays in its slice unless an edge before it is in
-    the same or a later slice, or an edge after it has to precede a
-    measurement.
-
-    Returns
-    -------
-    `dict`\[`tuple`\[`int`, `int`\], `tuple`\[`int`, `int`\]\]
-        Edge to its time slice and its position among the chained edges of that slice.
-    """
-    # Latest slice of each edge: before its nodes are measured, and no later than the edges after it.
-    latest = {edge: min(measure.get(node, horizon) for node in edge) - 1 for edge in order}
-    for edge in reversed(order):
-        for earlier in before[edge]:
-            latest[earlier] = min(latest[earlier], latest[edge])
-
-    slots: dict[tuple[int, int], tuple[int, int]] = {}
-    for edge in order:
-        time, position = min(entangle[edge], latest[edge]), 0
-        for earlier in before[edge]:
-            earlier_time, earlier_position = slots[earlier]
-            if earlier_time > time:
-                time, position = earlier_time, earlier_position + 1
-            elif earlier_time == time:
-                position = max(position, earlier_position + 1)
-        slots[edge] = (time, position)
-    return slots
-
-
 class Scheduler:
     r"""Schedule graph preparation and measurements.
 
@@ -177,6 +139,12 @@ class Scheduler:
         A mapping from node indices to their measurement time.
     entangle_time : `dict`\[`tuple`\[`int`, `int`\], `int` | `None`\]
         A mapping from edge (as tuple of two node indices) to their entanglement time.
+    entangle_dag : `dict`\[`tuple`\[`int`, `int`\], `set`\[`tuple`\[`int`, `int`\]\]\]
+        Entanglement order: a mapping from an edge to the edges that are
+        entangled in a later time slice, with edges keyed as in
+        entangle_time. It is empty unless `order_entanglement` adds chains
+        to it. `solve_schedule` follows it together with dag, and
+        `validate_schedule` checks the entanglement times against it.
     """
 
     graph: BaseGraphState
@@ -184,6 +152,7 @@ class Scheduler:
     prepare_time: dict[int, int | None]
     measure_time: dict[int, int | None]
     entangle_time: dict[tuple[int, int], int | None]
+    entangle_dag: dict[tuple[int, int], set[tuple[int, int]]]
 
     def __init__(
         self,
@@ -198,6 +167,7 @@ class Scheduler:
         self.measure_time = dict.fromkeys(graph.nodes - unmeasured_output_nodes(graph))
         # Initialize entangle_time for all edges
         self.entangle_time = dict.fromkeys(graph.edges)
+        self.entangle_dag = {}
 
     def num_slices(self) -> int:
         r"""Return the number of slices in the schedule.
@@ -270,8 +240,7 @@ class Scheduler:
         (with `None` value) are automatically scheduled using `auto_schedule_entanglement()`.
 
         A given ``entangle_time`` replaces every entanglement time: an edge that it does not
-        list is auto-scheduled, whatever time it had before. Use `sequence_entanglement` to
-        order edges of an existing schedule without moving the others.
+        list is auto-scheduled, whatever time it had before.
 
         The graph is treated as undirected. For convenience, `entangle_time` accepts edges
         in either order: both ``(u, v)`` and ``(v, u)`` are recognized. If both keys are
@@ -415,15 +384,20 @@ class Scheduler:
         Each edge is scheduled at the time when both of its endpoints are prepared.
         For edges involving input nodes, they are scheduled when the non-input node is prepared.
         Input nodes are considered to be prepared at time -1 (before the first time slice).
+        An edge of entangle_dag is scheduled no earlier than one time slice after the
+        edges ordered before it.
 
         Note
         ----
         Only schedules entanglement for edges with `None` time. Preserves manually set times.
-        Validation of measurement causality is performed by `validate_schedule()`.
+        Validation of measurement causality and of the entanglement order is performed by
+        `validate_schedule()`.
         """
         # input_node_indices copies the registration map on every access; take it once.
         input_nodes = self.graph.input_node_indices
-        for edge in self.graph.edges:
+        # Earliest time slice of each edge that entangle_dag orders after a scheduled edge.
+        earliest: dict[tuple[int, int], int] = {}
+        for edge in self._edges_in_entangle_order():
             node1, node2 = edge
 
             # Get preparation times (input nodes are considered prepared at time -1)
@@ -439,136 +413,131 @@ class Scheduler:
             # Only schedule if not already scheduled (preserve manual settings)
             if time1 is not None and time2 is not None and self.entangle_time[edge] is None:
                 # Keep executable slices non-negative even when both endpoints are inputs.
-                self.entangle_time[edge] = max(time1, time2, 0)
+                self.entangle_time[edge] = max(time1, time2, earliest.get(edge, 0))
 
-    def sequence_entanglement(
-        self,
-        chains: Iterable[Sequence[tuple[int, int]]],
-        *,
-        prepare_earlier: bool = False,
-    ) -> None:
-        r"""Entangle the edges of each chain in strictly increasing time slices.
+            time = self.entangle_time[edge]
+            if time is not None:
+                for later in self.entangle_dag.get(edge, ()):
+                    earliest[later] = max(earliest.get(later, 0), time + 1)
+
+    def order_entanglement(self, chains: Iterable[Sequence[tuple[int, int]]]) -> None:
+        r"""Require the edges of each chain to be entangled in strictly increasing time slices.
 
         A chain lists graph edges in the order in which they are to be
         entangled. The edges of one time slice are in no particular order, so
-        two edges are ordered only when they are in different slices. This
-        method changes a valid schedule as little as the chains require:
+        two edges are ordered only when they are in different slices. The
+        chains are added to entangle_dag; they may share edges, and together
+        with the order already there they are a partial order of the edges.
 
-        - An edge keeps its time slice if the edges before it in its chains are
-          in earlier slices. Otherwise it moves to the latest slice among them,
-          and that slice is split so that the edge comes after them.
-        - An edge moves to an earlier slice only where an edge after it in a
-          chain has to be entangled before one of its nodes is measured.
-        - Every other edge keeps its slice, and the order of preparations and
-          measurements is unchanged. When a slice is split, its preparations,
-          its measurements, and its other edges stay in the first part.
-
-        Calling the method again with the same chains changes nothing. Chains
-        may share edges; together they are a partial order of the edges.
-
-        Each split adds a time slice to the schedule. A node that is live
-        across the split waits one more slice, which a noise model with idle
-        noise counts.
+        Call this before `solve_schedule`, which then chooses the preparation,
+        entanglement, and measurement times from this order and the
+        measurement dependencies together. A schedule set with
+        `manual_schedule` has to follow the order, and entanglement times it
+        leaves out are scheduled after the edges ordered before them.
 
         Parameters
         ----------
         chains : `collections.abc.Iterable`\[`collections.abc.Sequence`\[`tuple`\[`int`, `int`\]\]\]
             Chains of graph edges. An edge is accepted in either orientation.
-        prepare_earlier : `bool`, optional
-            Whether a node may be prepared earlier than scheduled. A chain can
-            place an edge before the measurement of a node that is measured
-            before one of the edge's own nodes is prepared. By default this
-            raises an error. If True, that node is prepared in the slice of the
-            edge instead, which can raise the number of live nodes above a
-            limit the schedule was solved with.
 
         Raises
         ------
         ValueError
-            If the schedule is not valid, an edge has no entanglement time, a
-            chain names an edge that is not in the graph, chains is a single
-            chain instead of a collection of chains, the chains order edges
-            in a cycle, or a node would have to be prepared earlier and
-            prepare_earlier is False. The schedule is unchanged in that case.
+            If a chain names an edge that is not in the graph, chains is a
+            single chain instead of a collection of chains, or the edges are
+            ordered in a cycle. entangle_dag is unchanged in that case.
         """
-        self.validate_schedule()
-        before = self._edges_before(chains)
+        entangle_dag = {edge: set(later) for edge, later in self.entangle_dag.items()}
+        for chain in chains:
+            edges = [self._graph_edge(edge) for edge in chain]
+            for edge in edges:
+                entangle_dag.setdefault(edge, set())
+            for earlier, later in pairwise(edges):
+                entangle_dag[earlier].add(later)
         try:
-            order = tuple(TopologicalSorter(before).static_order())
+            TopologicalSorter(entangle_dag).prepare()
         except CycleError as error:
             msg = f"The chains order edges in a cycle: {error.args[1]}."
             raise ValueError(msg) from error
+        self.entangle_dag = entangle_dag
 
-        prepare = {node: time for node, time in self.prepare_time.items() if time is not None}
-        measure = {node: time for node, time in self.measure_time.items() if time is not None}
-        entangle = {edge: time for edge, time in self.entangle_time.items() if time is not None}
-        if len(entangle) != len(self.entangle_time):
-            msg = "Set the entanglement times with manual_schedule or solve_schedule before sequencing them."
-            raise ValueError(msg)
-
-        horizon = self.num_slices()
-        slots = _chain_slots(order, before, entangle, measure, horizon)
-        for edge, (time, _position) in slots.items():
-            for node in edge:
-                # Inputs are prepared before slice 0 and have no prepare time.
-                if prepare.get(node, time) <= time:
-                    continue
-                if not prepare_earlier:
-                    msg = (
-                        f"Edge {edge} has to be entangled by time slice {time} for the edges after it in a chain, "
-                        f"but node {node} is prepared at time slice {prepare[node]}. "
-                        "Prepare it earlier or pass prepare_earlier=True."
-                    )
-                    raise ValueError(msg)
-                prepare[node] = time
-
-        widths = [1] * horizon
-        for time, position in slots.values():
-            widths[time] = max(widths[time], position + 1)
-        offsets = list(accumulate(widths, initial=0))
-        self.prepare_time = {node: offsets[time] for node, time in prepare.items()}
-        self.measure_time = {node: offsets[time] for node, time in measure.items()}
-        self.entangle_time = {
-            edge: offsets[slots[edge][0]] + slots[edge][1] if edge in slots else offsets[time]
-            for edge, time in entangle.items()
-        }
-
-    def _edges_before(self, chains: Iterable[Sequence[tuple[int, int]]]) -> dict[tuple[int, int], set[tuple[int, int]]]:
-        r"""Map each edge of the chains to the edges that a chain places directly before it.
+    def _graph_edge(self, edge: tuple[int, int]) -> tuple[int, int]:
+        r"""Return a graph edge given in either orientation as it is keyed in entangle_time.
 
         Returns
         -------
-        `dict`\[`tuple`\[`int`, `int`\], `set`\[`tuple`\[`int`, `int`\]\]\]
-            Edges as keyed in `entangle_time`.
+        `tuple`\[`int`, `int`\]
+            The edge as keyed in entangle_time.
 
         Raises
         ------
         ValueError
-            If a chain names an edge that is not in the graph, or holds a node where an edge is expected.
+            If edge is not an edge of the graph, or is a node where an edge is expected.
         """
-        canonical = {frozenset(edge): edge for edge in self.entangle_time}
-        before: dict[tuple[int, int], set[tuple[int, int]]] = {}
-        for chain in chains:
-            edges: list[tuple[int, int]] = []
-            for edge in chain:
-                try:
-                    nodes = frozenset(edge)
-                except TypeError:
-                    # A single chain passed as chains: its edges are read as chains and their nodes as edges.
-                    msg = (
-                        f"{edge!r} is not an edge. chains holds chains, and each chain holds (node, node) edges; "
-                        "to order a single chain, pass [chain]."
-                    )
-                    raise ValueError(msg) from None
-                known = canonical.get(nodes)
-                if known is None:
-                    msg = f"{tuple(edge)} is not an edge of the graph."
+        try:
+            first, second = edge
+        except TypeError:
+            # A single chain passed as chains: its edges are read as chains and their nodes as edges.
+            msg = (
+                f"{edge!r} is not an edge. chains holds chains, and each chain holds (node, node) edges; "
+                "to order a single chain, pass [chain]."
+            )
+            raise ValueError(msg) from None
+        for oriented in ((first, second), (second, first)):
+            if oriented in self.entangle_time:
+                return oriented
+        msg = f"{tuple(edge)} is not an edge of the graph."
+        raise ValueError(msg)
+
+    def _edges_in_entangle_order(self) -> Iterable[tuple[int, int]]:
+        r"""List every graph edge, each edge of entangle_dag after the edges ordered before it.
+
+        Returns
+        -------
+        `collections.abc.Iterable`\[`tuple`\[`int`, `int`\]\]
+            Edges as keyed in entangle_time.
+
+        Raises
+        ------
+        ValueError
+            If entangle_dag names an edge that is not keyed in entangle_time, or orders edges in a cycle.
+        """
+        if not self.entangle_dag:
+            return self.graph.edges
+        try:
+            # TopologicalSorter reads the mapped edges as predecessors, so it lists the later edges first.
+            ordered = tuple(TopologicalSorter(self.entangle_dag).static_order())[::-1]
+        except CycleError as error:
+            msg = f"entangle_dag orders edges in a cycle: {error.args[1]}."
+            raise ValueError(msg) from error
+        unknown = [edge for edge in ordered if edge not in self.entangle_time]
+        if unknown:
+            msg = f"entangle_dag names {unknown}, which are not edges as keyed in entangle_time."
+            raise ValueError(msg)
+        placed = set(ordered)
+        return (*ordered, *(edge for edge in self.entangle_time if edge not in placed))
+
+    def _validate_entangle_order(self) -> None:
+        """Validate that entanglement times follow entangle_dag.
+
+        Raises
+        ------
+        ValueError
+            If entangle_dag names an edge that is not keyed in entangle_time, or an edge is not
+            entangled in an earlier time slice than an edge ordered after it.
+        """
+        for earlier, later_edges in self.entangle_dag.items():
+            for later in later_edges:
+                if earlier not in self.entangle_time or later not in self.entangle_time:
+                    msg = f"entangle_dag orders {earlier} before {later}, which are not both keyed in entangle_time."
                     raise ValueError(msg)
-                edges.append(known)
-                before.setdefault(known, set())
-            for first, second in pairwise(edges):
-                before[second].add(first)
-        return before
+                earlier_time, later_time = self.entangle_time[earlier], self.entangle_time[later]
+                if earlier_time is not None and later_time is not None and earlier_time >= later_time:
+                    msg = (
+                        f"Entanglement order violation: edge {earlier} (entangle_time={earlier_time}) "
+                        f"must be entangled before edge {later} (entangle_time={later_time})"
+                    )
+                    raise ValueError(msg)
 
     def _validate_entangle_time_constraints(self) -> None:
         """Validate that entanglement times respect preparation and measurement constraints.
@@ -676,6 +645,7 @@ class Scheduler:
 
           - Entanglement happens AFTER both nodes are prepared
           - Entanglement happens BEFORE either node is measured
+          - An edge of entangle_dag is entangled in an earlier time slice than the edges ordered after it
 
         Parameters
         ----------
@@ -693,6 +663,7 @@ class Scheduler:
         # Validate entanglement times only if at least one edge has a scheduled time
         if any(time is not None for time in self.entangle_time.values()):
             self._validate_entangle_time_constraints()
+            self._validate_entangle_order()
 
     def solve_schedule(
         self,
@@ -715,24 +686,35 @@ class Scheduler:
         `bool`
             True if a solution was found and applied, False otherwise.
 
+        Raises
+        ------
+        ValueError
+            If entangle_dag names an edge that is not in the graph or orders edges in a cycle.
+
         Note
         ----
         Each successful solve replaces the complete schedule, including CZ times.
-        Apply `sequence_entanglement` to the new schedule to order its edges.
-        """
+        Preparation, entanglement, and measurement times are chosen together, so
+        that the measurements follow dag and the entanglement follows entangle_dag.
+        """  # ruff:ignore[docstring-extraneous-exception]
         if config is None:
             config = ScheduleConfig(Strategy.MINIMIZE_TIME)
+        if self.entangle_dag:
+            # Reject an order with an unknown edge or a cycle before solving.
+            self._edges_in_entangle_order()
 
         result: tuple[dict[int, int], dict[int, int]] | None
         if config.use_greedy:
             # Use fast greedy heuristics
             if config.strategy == Strategy.MINIMIZE_TIME:
-                result = greedy_minimize_time(self.graph, self.dag, max_qubit_count=config.max_qubit_count)
+                result = greedy_minimize_time(
+                    self.graph, self.dag, max_qubit_count=config.max_qubit_count, entangle_dag=self.entangle_dag
+                )
             else:  # Strategy.MINIMIZE_SPACE
-                result = greedy_minimize_space(self.graph, self.dag)
+                result = greedy_minimize_space(self.graph, self.dag, entangle_dag=self.entangle_dag)
         else:
             # Use CP-SAT solver for optimal solution
-            result = solve_schedule(self.graph, self.dag, config, timeout)
+            result = solve_schedule(self.graph, self.dag, config, timeout, entangle_dag=self.entangle_dag)
 
         if result is None:
             return False

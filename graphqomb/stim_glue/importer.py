@@ -217,8 +217,8 @@ class StimImportIR:
         wire; a Y factor under Type I foliation has a Z leg followed by an X
         leg. With a single ancilla every leg starts at the record node. With a
         cat ancilla each leg starts at its own cat node, and the last cat node
-        is the record node. The import does not schedule the legs; pass them
-        to `Scheduler.sequence_entanglement` as chains to order them.
+        is the record node. The import does not order the legs; pass them to
+        `Scheduler.order_entanglement` as chains before solving the schedule.
     mpp_cat_rings : `dict`\[`int`, `MppCatRing`\]
         Absolute source measurement record of each Pauli product measured
         through a cat ring to the cat nodes and connectors of that ring. A
@@ -673,9 +673,9 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     The result lists the legs of each product in the order of its targets
     and the ring of each cat ancilla. The schedule of this function leaves
     the edges of one time slice in no particular order. To choose the order
-    in which edges are entangled, import with `stim_circuit_to_ir`, order the
-    edges with `Scheduler.sequence_entanglement` or
-    `Scheduler.manual_schedule`, and lower with `StimImportIR.to_pattern`.
+    in which edges are entangled, import with `stim_circuit_to_ir`, give the
+    order to `Scheduler.order_entanglement` before solving the schedule, and
+    lower with `StimImportIR.to_pattern`.
 
     Returns
     -------

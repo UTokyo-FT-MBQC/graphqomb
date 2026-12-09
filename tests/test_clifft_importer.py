@@ -250,9 +250,8 @@ def test_clifft_import_reads_the_mpp_ancilla_tag_and_target_order() -> None:
         assert ir.mpp_cat_rings[0].cat_nodes == tuple(ancilla for ancilla, _ in ir.mpp_legs[0])
         assert [ancilla for ancilla, _ in ir.mpp_legs[1]] == [ir.record_to_node[1]] * 3
         scheduler = ir.make_scheduler()
+        scheduler.order_entanglement(ir.mpp_legs.values())
         assert scheduler.solve_schedule()
-        # The legs of the ring are on different cat nodes, whose data nodes the schedule prepares late.
-        scheduler.sequence_entanglement(ir.mpp_legs.values(), prepare_earlier=True)
         result = ir.to_pattern(scheduler)
 
         slices: dict[frozenset[int], int] = {}

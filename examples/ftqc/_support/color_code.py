@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from graphlib import TopologicalSorter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
-import numpy as np
 import stim
 
-from graphqomb.feedforward import inverse_dag_from_dag
+from graphqomb.common import Axis
 from graphqomb.noise_model import DepolarizingNoiseModel, MeasurementFlipNoiseModel
 from graphqomb.stim_glue import stim_compile
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from graphqomb.pattern import Pattern
     from graphqomb.stim_glue import StimImportIR
 
@@ -73,7 +69,7 @@ def triangular_color_code(distance: int) -> TriangularColorCode:
     )
 
 
-def memory_circuit(code: TriangularColorCode, rounds: int, basis: Literal["X", "Z"] = "Z") -> stim.Circuit:
+def memory_circuit(code: TriangularColorCode, rounds: int, basis: Axis = Axis.Z) -> stim.Circuit:
     """Write a noiseless memory experiment whose rounds are plaquette MPPs.
 
     Each round measures every X and Z plaquette in one ``MPP`` instruction.
@@ -94,18 +90,22 @@ def memory_circuit(code: TriangularColorCode, rounds: int, basis: Literal["X", "
     if rounds < 1:
         msg = "A memory experiment needs at least one round."
         raise ValueError(msg)
-    if basis not in {"X", "Z"}:
+    if basis not in {Axis.X, Axis.Z}:
         msg = "The memory basis must be X or Z."
         raise ValueError(msg)
     num_qubits = len(code.coordinates)
     count = len(code.plaquettes)
     qubits = " ".join(map(str, range(num_qubits)))
-    other = "X" if basis == "Z" else "Z"
+    other = Axis.X if basis is Axis.Z else Axis.Z
     products = " ".join(
-        "*".join(f"{pauli}{qubit}" for qubit in plaquette) for pauli in (other, basis) for plaquette in code.plaquettes
+        "*".join(f"{pauli.name}{qubit}" for qubit in plaquette)
+        for pauli in (other, basis)
+        for plaquette in code.plaquettes
     )
+    # Stim names the Z-basis reset and measurement R and M, and the X-basis ones RX and MX.
+    suffix = "X" if basis is Axis.X else ""
     lines = [f"QUBIT_COORDS({x}, {y}) {qubit}" for qubit, (x, y) in enumerate(code.coordinates)]
-    lines.append(f"R{'X' if basis == 'X' else ''} {qubits}")
+    lines.append(f"R{suffix} {qubits}")
     for round_index in range(rounds):
         lines.extend(("TICK", f"MPP {products}"))
         # This round's records: the other type first, then the memory type.
@@ -120,24 +120,12 @@ def memory_circuit(code: TriangularColorCode, rounds: int, basis: Literal["X", "
                         f"DETECTOR rec[{memory}] rec[{memory - 2 * count}]",
                     )
                 )
-    lines.extend(("TICK", f"M{'X' if basis == 'X' else ''} {qubits}"))
+    lines.extend(("TICK", f"M{suffix} {qubits}"))
     for plaquette, support in enumerate(code.plaquettes):
         data = " ".join(f"rec[{qubit - num_qubits}]" for qubit in support)
         lines.append(f"DETECTOR rec[{plaquette - count - num_qubits}] {data}")
     lines.append("OBSERVABLE_INCLUDE(0) " + " ".join(f"rec[{qubit - num_qubits}]" for qubit in code.logical))
     return stim.Circuit("\n".join(lines))
-
-
-def random_cz_order(ir: StimImportIR, seed: int) -> list[tuple[int, int]]:
-    r"""Shuffle the graph edges of an imported IR reproducibly.
-
-    Returns
-    -------
-    `list`\[`tuple`\[`int`, `int`\]\]
-        Every graph edge once, in an order fixed by seed.
-    """
-    edges = sorted(ir.graph.edges)
-    return [edges[index] for index in np.random.default_rng(seed).permutation(len(edges))]
 
 
 def cat_node_chains(ir: StimImportIR, *, legs_first: bool) -> list[list[tuple[int, int]]]:
@@ -146,7 +134,7 @@ def cat_node_chains(ir: StimImportIR, *, legs_first: bool) -> list[list[tuple[in
     Returns
     -------
     `list`\[`list`\[`tuple`\[`int`, `int`\]\]\]
-        One chain per cat node for ``Scheduler.sequence_entanglement``, with
+        One chain per cat node for ``Scheduler.order_entanglement``, with
         the leg before the ring edges if legs_first and after them otherwise.
     """
     chains: list[list[tuple[int, int]]] = []
@@ -158,41 +146,17 @@ def cat_node_chains(ir: StimImportIR, *, legs_first: bool) -> list[list[tuple[in
     return chains
 
 
-def pattern_with_cz_order(ir: StimImportIR, edge_order: Sequence[tuple[int, int]]) -> Pattern:
-    """Lower an imported IR with one CZ per time slice, in the given order.
-
-    Every node is prepared in slice 0 and measured after the last CZ in
-    dependency order, so ``edge_order`` alone decides how a fault spreads
-    through later CZ gates.
-
-    Returns
-    -------
-    `Pattern`
-        Pattern whose ``E`` commands follow ``edge_order``.
-
-    Raises
-    ------
-    ValueError
-        If edge_order does not list every graph edge exactly once.
-    """
-    edges = {frozenset(edge) for edge in ir.graph.edges}
-    if len(edge_order) != len(edges) or {frozenset(edge) for edge in edge_order} != edges:
-        msg = "edge_order must list every graph edge exactly once."
-        raise ValueError(msg)
-    scheduler = ir.make_scheduler()
-    entangle_time = {edge: time for time, edge in enumerate(edge_order, start=1)}
-    measure_order = TopologicalSorter(inverse_dag_from_dag(scheduler.dag)).static_order()
-    measure_time = {
-        node: time
-        for time, node in enumerate(measure_order, start=len(entangle_time) + 1)
-        if node in scheduler.measure_time
-    }
-    scheduler.manual_schedule(dict.fromkeys(scheduler.prepare_time, 0), measure_time, entangle_time)
-    return ir.to_pattern(scheduler).pattern
-
-
 def noisy_circuit(pattern: Pattern, p: float = 1e-3) -> stim.Circuit:
     """Export a pattern with depolarizing noise after each preparation and CZ, and measurement flips.
+
+    Parameters
+    ----------
+    pattern : `Pattern`
+        Pattern to export.
+    p : `float`, optional
+        Strength of every noise channel: the depolarizing probability after a
+        preparation and after a CZ, and the flip probability of a measurement
+        outcome. By default 1e-3.
 
     Returns
     -------

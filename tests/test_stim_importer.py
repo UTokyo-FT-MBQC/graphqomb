@@ -2672,14 +2672,14 @@ def _entangle_slices(pattern: Pattern) -> dict[frozenset[int], int]:
         pytest.param(("!Y0*Y1*Z2", "Y1*Y2*X0"), id="signed-yy-overlap"),
     ],
 )
-def test_mpp_legs_sequenced_as_chains_are_entangled_in_target_order(
+def test_mpp_legs_ordered_as_chains_are_entangled_in_target_order(
     products: tuple[str, ...], y_foliation: YFoliation
 ) -> None:
     text = _two_round_mpp_circuit(products)
     ir = stim_text_to_ir(text, y_foliation=y_foliation)
     scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(ir.mpp_legs.values())
     assert scheduler.solve_schedule()
-    scheduler.sequence_entanglement(ir.mpp_legs.values(), prepare_earlier=True)
     pattern = ir.to_pattern(scheduler).pattern
 
     slices = _entangle_slices(pattern)
@@ -2691,18 +2691,12 @@ def test_mpp_legs_sequenced_as_chains_are_entangled_in_target_order(
     assert compiled.num_detectors == stim.Circuit(text).num_detectors
     assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()
 
-    # Sequencing the same chains again leaves the schedule as it is.
-    num_slices = scheduler.num_slices()
-    scheduler.sequence_entanglement(ir.mpp_legs.values(), prepare_earlier=True)
-    assert scheduler.num_slices() == num_slices
-    assert _entangle_slices(ir.to_pattern(scheduler).pattern) == slices
-
 
 @pytest.mark.parametrize(
     ("product", "hook"),
     [("Z0*Z1*Z2*Z3", {1}), ("Z0*Z2*Z1*Z3", {0, 1, 2}), ("Z0*Z3*Z1*Z2", {0, 2}), ("Z3*Z2*Z0*Z1", {1})],
 )
-def test_sequenced_single_ancilla_hook_error_is_the_last_two_targets(product: str, hook: set[int]) -> None:
+def test_ordered_single_ancilla_hook_error_is_the_last_two_targets(product: str, hook: set[int]) -> None:
     # Detectors 0, 1, 2 compare the X readouts of qubits (0, 1), (1, 2), (2, 3).
     text = (
         f"RX 0 1 2 3\nTICK\nMPP {product}\nTICK\nMX 0 1 2 3\n"
@@ -2710,8 +2704,8 @@ def test_sequenced_single_ancilla_hook_error_is_the_last_two_targets(product: st
     )
     ir = stim_text_to_ir(text)
     scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(ir.mpp_legs.values())
     assert scheduler.solve_schedule()
-    scheduler.sequence_entanglement(ir.mpp_legs.values())
     noise = [DepolarizingNoiseModel(p1=1e-3, p2=1e-3), MeasurementFlipNoiseModel(p=1e-3)]
     compiled = stim.Circuit(stim_compile(ir.to_pattern(scheduler).pattern, noise_models=noise))
     signatures = {
@@ -2730,36 +2724,45 @@ def test_a_leg_order_other_than_the_target_order_is_a_chain_of_the_same_legs() -
     legs = ir.mpp_legs[0]
     chain = [legs[index] for index in (3, 1, 0, 2)]
     scheduler = ir.make_scheduler()
+    scheduler.order_entanglement([chain])
     assert scheduler.solve_schedule()
-    scheduler.sequence_entanglement([chain])
 
     slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
     times = [slices[frozenset(leg)] for leg in chain]
     assert times == sorted(set(times))
 
 
-def test_target_order_needs_an_earlier_preparation_when_a_later_target_is_measured_first() -> None:
+def test_target_order_prepares_an_earlier_target_before_a_later_target_is_measured() -> None:
     ir = stim_text_to_ir("MPP X0*Z1")
     (ancilla, first), (_, second) = ir.mpp_legs[0]
     scheduler = ir.make_scheduler()
     order = [node for node in TopologicalSorter(inverse_dag_from_dag(scheduler.dag)).static_order() if node != second]
     measure_time = {node: time for time, node in enumerate([second, *order], start=1) if node in scheduler.measure_time}
-    # The second target's data node is measured before the first target's data node exists.
+    # A schedule by hand: the second target's data node is measured before the first target's data node exists.
     prepare_time = dict.fromkeys(scheduler.prepare_time, 0) | {first: measure_time[second]}
     assert measure_time[ancilla] > measure_time[second]
     scheduler.manual_schedule(prepare_time, measure_time)
     ir.to_pattern(scheduler)
 
-    with pytest.raises(ValueError, match="prepare_earlier=True"):
-        scheduler.sequence_entanglement(ir.mpp_legs.values())
-    scheduler.sequence_entanglement(ir.mpp_legs.values(), prepare_earlier=True)
-    slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
+    # With the target order that schedule has no slice for the second leg, and its times are not moved.
+    scheduler.order_entanglement(ir.mpp_legs.values())
+    scheduler.manual_schedule(prepare_time, measure_time, {})
+    with pytest.raises(ValueError, match="is not before node"):
+        ir.to_pattern(scheduler)
 
-    assert slices[frozenset((ancilla, first))] < slices[frozenset((ancilla, second))]
-    prepared, measured = scheduler.prepare_time[first], scheduler.measure_time[second]
-    assert prepared is not None
-    assert measured is not None
-    assert prepared < measured
+    # A solve chooses the preparation and measurement times together with the order.
+    for config in (
+        None,
+        ScheduleConfig(Strategy.MINIMIZE_SPACE),
+        ScheduleConfig(Strategy.MINIMIZE_TIME, use_greedy=False),
+    ):
+        assert scheduler.solve_schedule(config)
+        slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
+        assert slices[frozenset((ancilla, first))] < slices[frozenset((ancilla, second))]
+        prepared, measured = scheduler.prepare_time[first], scheduler.measure_time[second]
+        assert prepared is not None
+        assert measured is not None
+        assert prepared < measured
 
 
 def _ring_first_schedule(ir: importer.StimImportIR, record: int) -> Scheduler:
@@ -2778,7 +2781,7 @@ def _ring_first_schedule(ir: importer.StimImportIR, record: int) -> Scheduler:
     return scheduler
 
 
-def test_sequencing_other_legs_keeps_a_hand_set_cat_schedule() -> None:
+def test_a_hand_set_cat_schedule_is_checked_against_the_entanglement_order() -> None:
     ir = stim_text_to_ir("RX 0 1 2 3\nTICK\nMPP[ancilla=cat] Z0*Z1*Z2*Z3\nMPP X0*X1*X2*X3\nTICK\nMX 0 1 2 3")
     assert set(ir.mpp_cat_rings) == {0}
     scheduler = _ring_first_schedule(ir, 0)
@@ -2788,24 +2791,27 @@ def test_sequencing_other_legs_keeps_a_hand_set_cat_schedule() -> None:
         slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
         return [slices[frozenset(edge)] for edge in edges]
 
-    cat_before = order_of((*ring_edges, *cat_legs))
-    assert cat_before == sorted(set(cat_before))
+    # The hand-set schedule follows this order, so it is lowered as it is.
+    scheduler.order_entanglement([[*ring_edges, *cat_legs]])
+    hand_set = order_of((*ring_edges, *cat_legs))
+    assert hand_set == sorted(set(hand_set))
 
-    # Only the single ancilla is sequenced; the hand-set cat edges keep their order.
-    scheduler.sequence_entanglement([single_legs])
-    cat_after = order_of((*ring_edges, *cat_legs))
-    assert cat_after == sorted(set(cat_after))
+    # The opposite of the order in which it entangles the legs of the single ancilla is not followed.
     single_times = order_of(single_legs)
-    assert single_times == sorted(set(single_times))
+    opposite = [leg for _, leg in sorted(zip(single_times, single_legs, strict=True), reverse=True)]
+    scheduler.order_entanglement([opposite])
+    with pytest.raises(ValueError, match="Entanglement order violation"):
+        ir.to_pattern(scheduler)
 
-    # The cat legs already follow the target order, so sequencing every product changes nothing.
-    scheduler.sequence_entanglement(ir.mpp_legs.values())
-    assert order_of((*ring_edges, *cat_legs)) == cat_after
-    assert order_of(single_legs) == single_times
+    # A solve follows both orders.
+    assert scheduler.solve_schedule()
+    for chain in ((*ring_edges, *cat_legs), opposite):
+        solved = order_of(chain)
+        assert solved == sorted(set(solved))
 
 
 @pytest.mark.parametrize("legs_first", [False, True])
-def test_cat_ring_edges_and_legs_are_sequenced_per_cat_node(legs_first: bool) -> None:
+def test_cat_ring_edges_and_legs_are_ordered_per_cat_node(legs_first: bool) -> None:
     text = "RX 0 1 2 3\nTICK\nMPP Z0*Z1*Z2*Z3\nTICK\nMX 0 1 2 3\nDETECTOR rec[-4] rec[-3] rec[-2] rec[-1]"
     ir = stim_text_to_ir(text, mpp_ancilla="cat")
     ring = ir.mpp_cat_rings[0]
@@ -2815,8 +2821,8 @@ def test_cat_ring_edges_and_legs_are_sequenced_per_cat_node(legs_first: bool) ->
         ring_edges = [(ring.connectors[position - 1], cat_node), (cat_node, ring.connectors[position])]
         chains.append([leg, *ring_edges] if legs_first else [*ring_edges, leg])
     scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(chains)
     assert scheduler.solve_schedule()
-    scheduler.sequence_entanglement(chains, prepare_earlier=True)
     pattern = ir.to_pattern(scheduler).pattern
 
     slices = _entangle_slices(pattern)
@@ -2829,18 +2835,41 @@ def test_cat_ring_edges_and_legs_are_sequenced_per_cat_node(legs_first: bool) ->
 
 
 @pytest.mark.parametrize("kind", ["single", "cat"])
-def test_resolving_a_sequenced_import_rebuilds_all_times(kind: Literal["single", "cat"]) -> None:
+def test_solving_again_after_a_hand_set_schedule_rebuilds_all_times(kind: Literal["single", "cat"]) -> None:
     ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla=kind)
     scheduler = ir.make_scheduler()
     assert scheduler.solve_schedule()
     original = scheduler.timeline
-    scheduler.sequence_entanglement(ir.mpp_legs.values(), prepare_earlier=True)
+    # One CZ per time slice, set by hand.
+    entangle_time = {edge: time for time, edge in enumerate(sorted(ir.graph.edges), start=1)}
+    order = TopologicalSorter(inverse_dag_from_dag(scheduler.dag)).static_order()
+    measure_time = {
+        node: time for time, node in enumerate(order, start=len(entangle_time) + 1) if node in scheduler.measure_time
+    }
+    scheduler.manual_schedule(dict.fromkeys(scheduler.prepare_time, 0), measure_time, entangle_time)
     assert scheduler.timeline != original
 
     assert scheduler.solve_schedule()
     assert scheduler.timeline == original
     scheduler.validate_schedule()
     ir.to_pattern(scheduler)
+
+
+@pytest.mark.parametrize("kind", ["single", "cat"])
+def test_every_solve_of_an_ordered_import_follows_the_leg_order(kind: Literal["single", "cat"]) -> None:
+    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla=kind)
+    scheduler = ir.make_scheduler()
+    assert scheduler.solve_schedule()
+    unordered = scheduler.num_slices()
+    scheduler.order_entanglement(ir.mpp_legs.values())
+
+    for _ in range(2):
+        assert scheduler.solve_schedule()
+        slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
+        times = [slices[frozenset(leg)] for leg in ir.mpp_legs[0]]
+        assert times == sorted(set(times))
+    # The legs of a single ancilla shared one time slice; those of a ring are on separate cat nodes.
+    assert scheduler.num_slices() - unordered == (3 if kind == "single" else 0)
 
 
 def test_cat_ring_feedforward_orders_only_the_measurements_it_corrects() -> None:
@@ -2886,7 +2915,8 @@ def test_cat_ring_measurements_are_ordered_until_the_feedforward_is_backpropagat
     assert not any(scheduler.dag.values())
     assert set(scheduler.entangle_time.values()) == {0}
     # Chains order the edges that the schedule left in one time slice.
-    scheduler.sequence_entanglement([ring.edges, backpropagated.mpp_legs[0]])
+    scheduler.order_entanglement([ring.edges, backpropagated.mpp_legs[0]])
+    assert scheduler.solve_schedule()
     result = backpropagated.to_pattern(scheduler)
     slices = _entangle_slices(result.pattern)
     for chain in (ring.edges, backpropagated.mpp_legs[0]):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from graphlib import TopologicalSorter
 from itertools import combinations
 from operator import itemgetter
 from typing import TYPE_CHECKING, Literal
@@ -14,16 +15,11 @@ import pytest
 import stim
 from matplotlib.collections import LineCollection, PathCollection
 
-from examples.ftqc._support.color_code import (
-    cat_node_chains,
-    memory_circuit,
-    noisy_circuit,
-    pattern_with_cz_order,
-    random_cz_order,
-    triangular_color_code,
-)
+from examples.ftqc._support.color_code import cat_node_chains, memory_circuit, noisy_circuit, triangular_color_code
 from examples.ftqc._support.color_code_layout import plot_product_layer
 from examples.ftqc._support.fault_distance import drop_detectors, error_mechanisms, fault_distance_bounds
+from graphqomb.common import Axis
+from graphqomb.feedforward import inverse_dag_from_dag
 from graphqomb.stim_glue import CAT_FLAG_TAG, flag_detector_indices, stim_circuit_to_ir, stim_circuit_to_pattern
 
 if TYPE_CHECKING:
@@ -31,6 +27,7 @@ if TYPE_CHECKING:
 
     from matplotlib.axes import Axes
 
+    from graphqomb.pattern import Pattern
     from graphqomb.stim_glue import StimImportIR
 
 mpl.use("Agg")
@@ -58,9 +55,9 @@ def test_triangular_color_code_rejects_unsupported_distances(distance: int) -> N
         triangular_color_code(distance)
 
 
-@pytest.mark.parametrize("basis", ["X", "Z"])
+@pytest.mark.parametrize("basis", [Axis.X, Axis.Z])
 @pytest.mark.parametrize("distance", [3, 5])
-def test_memory_circuit_has_code_distance_under_data_noise(distance: int, basis: Literal["X", "Z"]) -> None:
+def test_memory_circuit_has_code_distance_under_data_noise(distance: int, basis: Axis) -> None:
     code = triangular_color_code(distance)
     rounds = 2
     circuit = memory_circuit(code, rounds, basis)
@@ -75,7 +72,7 @@ def test_memory_circuit_has_code_distance_under_data_noise(distance: int, basis:
     assert not np.asarray(circuit.compile_detector_sampler(seed=5).sample(32, append_observables=True)).any()
 
     # A data error of the flipping type before the final readout: the distance is the code distance.
-    flip = "X_ERROR" if basis == "Z" else "Z_ERROR"
+    flip = "X_ERROR" if basis is Axis.Z else "Z_ERROR"
     noisy = stim.Circuit()
     for instruction in circuit:
         if instruction.name in {"M", "MX"}:
@@ -89,7 +86,7 @@ def test_memory_circuit_rejects_invalid_arguments() -> None:
     with pytest.raises(ValueError, match="at least one round"):
         memory_circuit(code, 0)
     with pytest.raises(ValueError, match="basis must be"):
-        memory_circuit(code, 2, "Y")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        memory_circuit(code, 2, Axis.Y)
 
 
 @pytest.mark.parametrize(
@@ -123,7 +120,26 @@ def test_fault_distance_bounds_report_an_uncertified_gap() -> None:
     assert fault_distance_bounds(circuit, exhaustive_weight=0) == (1, 5)
     assert fault_distance_bounds(circuit, exhaustive_weight=2) == (3, 5)
     with pytest.raises(ValueError, match="exhaustive_weight"):
-        fault_distance_bounds(circuit, exhaustive_weight=5)
+        fault_distance_bounds(circuit, exhaustive_weight=-1)
+
+
+def test_fault_distance_bounds_decide_weights_above_four_with_larger_sets() -> None:
+    circuit = stim.Circuit.generated(
+        "repetition_code:memory", distance=7, rounds=2, before_round_data_depolarization=1e-3
+    )
+
+    # Weights five and six match the detection events of sets of three mechanisms.
+    assert fault_distance_bounds(circuit, exhaustive_weight=6) == (7, 7)
+    assert fault_distance_bounds(circuit, exhaustive_weight=7) == (7, 7)
+
+
+def test_fault_distance_bounds_compare_more_than_64_observables() -> None:
+    # Only the last of 70 observables can be flipped, which the first 64-bit word of the masks does not show.
+    circuit = stim.Circuit("R 0\nX_ERROR(0.1) 0\nM 0\nOBSERVABLE_INCLUDE(69) rec[-1]")
+    assert circuit.num_observables == 70
+
+    assert error_mechanisms(circuit) == [(frozenset(), 1 << 69)]
+    assert fault_distance_bounds(circuit) == (1, 1)
 
 
 def test_fault_distance_bounds_leave_the_upper_bound_open_without_a_logical_error() -> None:
@@ -159,8 +175,19 @@ def test_drop_detectors_removes_only_the_tagged_ones() -> None:
     assert str(dropped) == "R 0 1\nM 0 1\nDETECTOR rec[-2]\nOBSERVABLE_INCLUDE(0) rec[-1]"
 
 
-def _cz_orders(ir: StimImportIR, seeds: int) -> list[list[tuple[int, int]]]:
-    return [sorted(ir.graph.edges), *(random_cz_order(ir, seed) for seed in range(seeds))]
+def _serial_cz_order(ir: StimImportIR, seed: int | None) -> Pattern:
+    """Lower an IR with every node prepared first and one CZ per time slice, sorted or shuffled by seed."""
+    edges = sorted(ir.graph.edges)
+    if seed is not None:
+        edges = [edges[index] for index in np.random.default_rng(seed).permutation(len(edges))]
+    scheduler = ir.make_scheduler()
+    entangle_time = {edge: time for time, edge in enumerate(edges, start=1)}
+    measure_order = TopologicalSorter(inverse_dag_from_dag(scheduler.dag)).static_order()
+    measure_time = {
+        node: time for time, node in enumerate(measure_order, start=len(edges) + 1) if node in scheduler.measure_time
+    }
+    scheduler.manual_schedule(dict.fromkeys(scheduler.prepare_time, 0), measure_time, entangle_time)
+    return ir.to_pattern(scheduler).pattern
 
 
 @pytest.mark.parametrize("weight", [4, 6])
@@ -174,8 +201,7 @@ def test_one_fault_on_a_cat_ring_reaches_one_data_wire_in_every_cz_order(weight:
 
     def unflagged_signatures(kind: Literal["single", "cat"], order_seed: int | None) -> set[frozenset[int]]:
         ir = stim_circuit_to_ir(source, mpp_ancilla=kind)
-        order = sorted(ir.graph.edges) if order_seed is None else random_cz_order(ir, order_seed)
-        circuit = noisy_circuit(pattern_with_cz_order(ir, order))
+        circuit = noisy_circuit(_serial_cz_order(ir, order_seed))
         flags = set(flag_detector_indices(circuit, CAT_FLAG_TAG))
         return {fired for fired, _ in error_mechanisms(circuit) if not fired & flags}
 
@@ -184,15 +210,14 @@ def test_one_fault_on_a_cat_ring_reaches_one_data_wire_in_every_cz_order(weight:
         assert not unflagged_signatures("single", order_seed) <= one_wire
 
 
-def test_cat_ancillas_keep_the_distance_three_in_every_cz_order() -> None:
+def test_cat_ancillas_keep_the_distance_three_in_serial_cz_orders() -> None:
     source = memory_circuit(triangular_color_code(3), 2)
     single = stim_circuit_to_ir(source)
     cat = stim_circuit_to_ir(source, mpp_ancilla="cat")
 
-    for order in _cz_orders(single, seeds=3):
-        assert fault_distance_bounds(noisy_circuit(pattern_with_cz_order(single, order))) == (2, 2)
-    for order in _cz_orders(cat, seeds=3):
-        circuit = noisy_circuit(pattern_with_cz_order(cat, order))
+    for seed in (None, 0, 1, 2):
+        assert fault_distance_bounds(noisy_circuit(_serial_cz_order(single, seed))) == (2, 2)
+        circuit = noisy_circuit(_serial_cz_order(cat, seed))
         assert fault_distance_bounds(circuit) == (3, 3)
         # Without the flag checks one fault on a cat ring is a two-qubit data error again.
         assert fault_distance_bounds(drop_detectors(circuit, CAT_FLAG_TAG)) == (2, 2)
@@ -200,15 +225,16 @@ def test_cat_ancillas_keep_the_distance_three_in_every_cz_order() -> None:
 
 def test_cat_ancillas_keep_the_distance_five() -> None:
     source = memory_circuit(triangular_color_code(5), 2)
-    single = stim_circuit_to_ir(source)
-    cat = stim_circuit_to_ir(source, mpp_ancilla="cat")
 
-    assert fault_distance_bounds(noisy_circuit(pattern_with_cz_order(single, sorted(single.graph.edges)))) == (3, 3)
-    assert fault_distance_bounds(noisy_circuit(pattern_with_cz_order(cat, sorted(cat.graph.edges)))) == (5, 5)
+    single = noisy_circuit(stim_circuit_to_pattern(source).pattern)
+    cat = noisy_circuit(stim_circuit_to_pattern(source, mpp_ancilla="cat").pattern)
+
+    assert fault_distance_bounds(single) == (3, 3)
+    assert fault_distance_bounds(cat) == (5, 5)
 
 
 def test_default_schedule_keeps_the_distance_with_cat_ancillas() -> None:
-    source = memory_circuit(triangular_color_code(3), 3, "X")
+    source = memory_circuit(triangular_color_code(3), 3, Axis.X)
 
     single = noisy_circuit(stim_circuit_to_pattern(source).pattern)
     cat = noisy_circuit(stim_circuit_to_pattern(source, mpp_ancilla="cat").pattern)
@@ -217,20 +243,18 @@ def test_default_schedule_keeps_the_distance_with_cat_ancillas() -> None:
     assert fault_distance_bounds(cat) == (3, 3)
 
 
-def _sequenced(
-    ir: StimImportIR, chains: Iterable[Sequence[tuple[int, int]]], *, prepare_earlier: bool = False
-) -> stim.Circuit:
-    """Compile with the default schedule after entangling each chain of edges in order."""
+def _ordered(ir: StimImportIR, chains: Iterable[Sequence[tuple[int, int]]]) -> stim.Circuit:
+    """Compile with each chain of edges entangled in order."""
     scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(chains)
     assert scheduler.solve_schedule()
-    scheduler.sequence_entanglement(chains, prepare_earlier=prepare_earlier)
     return noisy_circuit(ir.to_pattern(scheduler).pattern)
 
 
 def _in_target_order(source: stim.Circuit) -> stim.Circuit:
     """Compile with the legs of each single ancilla entangled in the order of the MPP targets."""
     ir = stim_circuit_to_ir(source)
-    return _sequenced(ir, ir.mpp_legs.values())
+    return _ordered(ir, ir.mpp_legs.values())
 
 
 def test_single_ancillas_in_target_order_lose_the_color_code_distance() -> None:
@@ -264,12 +288,8 @@ def test_cat_node_chains_order_the_three_edges_of_every_cat_node() -> None:
 @pytest.mark.parametrize("legs_first", [False, True])
 def test_cat_ancillas_keep_the_distance_three_with_the_edges_of_each_cat_node_chained(legs_first: bool) -> None:
     ir = stim_circuit_to_ir(memory_circuit(triangular_color_code(3), 2), mpp_ancilla="cat")
-    chains = cat_node_chains(ir, legs_first=legs_first)
-    # The default schedule prepares some nodes after the time slice in which a chain entangles them.
-    with pytest.raises(ValueError, match="prepare_earlier=True"):
-        _sequenced(ir, chains)
 
-    circuit = _sequenced(ir, chains, prepare_earlier=True)
+    circuit = _ordered(ir, cat_node_chains(ir, legs_first=legs_first))
 
     assert fault_distance_bounds(circuit) == (3, 3)
     assert fault_distance_bounds(drop_detectors(circuit, CAT_FLAG_TAG)) == (2, 2)
@@ -367,38 +387,6 @@ def test_single_ancillas_keep_the_surface_code_distance_when_the_target_order_fi
 
     assert fault_distance_bounds(_in_target_order(fitting)) == (distance, distance)
     assert fault_distance_bounds(_in_target_order(unfitting)) == ((distance + 1) // 2, (distance + 1) // 2)
-
-
-def test_pattern_with_cz_order_applies_one_cz_per_slice_in_order() -> None:
-    ir = stim_circuit_to_ir(stim.Circuit("RX 0 1 2\nTICK\nMPP Z0*Z1*Z2\nTICK\nMX 0 1 2"), mpp_ancilla="cat")
-    order = sorted(ir.graph.edges, reverse=True)
-
-    circuit = stim.Circuit(str(noisy_circuit(pattern_with_cz_order(ir, order), p=0.0)))
-
-    applied = [
-        tuple(sorted(target.value for target in inst.targets_copy()))
-        for inst in circuit
-        if isinstance(inst, stim.CircuitInstruction) and inst.name == "CZ"
-    ]
-    assert applied == [tuple(sorted(edge)) for edge in order]
-    assert circuit.detector_error_model().num_errors == 0
-
-
-def test_random_cz_order_is_a_reproducible_permutation() -> None:
-    ir = stim_circuit_to_ir(stim.Circuit("RX 0 1 2\nTICK\nMPP Z0*Z1*Z2\nTICK\nMX 0 1 2"), mpp_ancilla="cat")
-
-    assert sorted(random_cz_order(ir, 0)) == sorted(ir.graph.edges)
-    assert random_cz_order(ir, 0) == random_cz_order(ir, 0)
-    assert random_cz_order(ir, 0) != random_cz_order(ir, 1)
-
-
-def test_pattern_with_cz_order_rejects_an_incomplete_order() -> None:
-    ir = stim_circuit_to_ir(stim.Circuit("RX 0 1\nTICK\nMPP Z0*Z1\nTICK\nMX 0 1"))
-
-    with pytest.raises(ValueError, match="every graph edge exactly once"):
-        pattern_with_cz_order(ir, sorted(ir.graph.edges)[1:])
-    with pytest.raises(ValueError, match="every graph edge exactly once"):
-        pattern_with_cz_order(ir, [*sorted(ir.graph.edges), next(iter(ir.graph.edges))])
 
 
 def _layer_of_record(ir: StimImportIR, record: int) -> dict[int, tuple[float, float]]:

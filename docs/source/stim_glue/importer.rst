@@ -363,9 +363,12 @@ ordered only when they are in different time slices. The default schedule
 entangles an edge as soon as both of its nodes are prepared, which usually
 puts all legs of a single ancilla in one time slice.
 
-:meth:`~graphqomb.scheduler.core.Scheduler.sequence_entanglement` orders edges
-in a schedule. It takes chains of edges and entangles the edges of each chain
-in strictly increasing time slices:
+:meth:`~graphqomb.scheduler.core.Scheduler.order_entanglement` gives the
+scheduler an order to follow. It takes chains of edges, and the edges of each
+chain are entangled in strictly increasing time slices.
+``Scheduler.solve_schedule`` then chooses the preparation, entanglement, and
+measurement times together, from this order and the measurement dependencies
+of the feedforward:
 
 .. code-block:: python
 
@@ -373,9 +376,9 @@ in strictly increasing time slices:
 
    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3")
    scheduler = ir.make_scheduler()
-   scheduler.solve_schedule()
    # One chain per product: its legs in the order of the MPP targets.
-   scheduler.sequence_entanglement(ir.mpp_legs.values())
+   scheduler.order_entanglement(ir.mpp_legs.values())
+   scheduler.solve_schedule()
    result = ir.to_pattern(scheduler)
 
 With this chain, a fault on the single ancilla between its second and third
@@ -385,9 +388,9 @@ order is a chain of the same legs:
 .. code-block:: python
 
    scheduler = ir.make_scheduler()
-   scheduler.solve_schedule()
    legs = ir.mpp_legs[0]
-   scheduler.sequence_entanglement([[legs[3], legs[1], legs[0], legs[2]]])
+   scheduler.order_entanglement([[legs[3], legs[1], legs[0], legs[2]]])
+   scheduler.solve_schedule()
    result = ir.to_pattern(scheduler)
 
 The order that keeps the distance of a code depends on the code and on the
@@ -400,7 +403,6 @@ with its two connectors before its data wire:
 
    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
    scheduler = ir.make_scheduler()
-   scheduler.solve_schedule()
    ring = ir.mpp_cat_rings[0]
    chains = []
    for position, leg in enumerate(ir.mpp_legs[0]):
@@ -410,26 +412,22 @@ with its two connectors before its data wire:
            (cat_node, ring.connectors[position]),
        ]
        chains.append([*ring_edges, leg])
-   scheduler.sequence_entanglement(chains)
+   scheduler.order_entanglement(chains)
+   scheduler.solve_schedule()
    result = ir.to_pattern(scheduler)
 
 Chains may share edges, and together they are a partial order of the edges.
-``sequence_entanglement`` moves an edge only where a chain requires it. Every
-other edge keeps its time slice, including one set with
-``Scheduler.manual_schedule``, and a second call with the same chains changes
-nothing. A new ``solve_schedule()`` computes fresh preparation, measurement,
-and CZ times. Apply ``sequence_entanglement`` after each solve that needs
-a specific CZ order.
+The scheduler keeps it in ``Scheduler.entangle_dag``, which maps each edge to
+the edges entangled in a later time slice, next to the measurement
+dependencies in ``Scheduler.dag``. Every solve follows both, with any
+``ScheduleConfig``. Without a limit on the live qubits, a schedule exists for
+every order of the edges and every order of the measurements, because a node
+can be prepared as early as an edge needs it.
 
-Ordering edges costs time slices. Where a chain orders several edges of one
-time slice, that slice is split, and the other live nodes wait during the
-added slices. A noise model with idle noise counts them.
-
-A chain can place an edge before the measurement of a node that the schedule
-measures before one of the edge's own nodes is prepared. The method then
-raises an error. Pass ``prepare_earlier=True`` to prepare that node earlier
-instead, which can raise the number of live nodes above a limit the schedule
-was solved with.
+Ordering edges costs time slices where the default schedule entangles the
+ordered edges together: the four legs of the single ancilla above take four
+time slices instead of one. The other live nodes wait during the added
+slices, which a noise model with idle noise counts.
 
 Chains do not change the order of measurements. The feedforward of a ring
 is the wire flow :math:`a_i \to c_i \to a_{i+1}`. The import removes its X
@@ -443,12 +441,13 @@ least :math:`w` time slices, and the cat nodes need not be live at the same
 time. For a circuit of Pauli measurements,
 ``ir.feedforward.backpropagate(ir.graph)`` removes these dependencies; see
 `Import before scheduling`_. The solved schedule then entangles every edge in
-one time slice, in no particular order, until chains are given.
+one time slice, in no particular order, unless chains are given.
 
 ``Scheduler.manual_schedule`` sets a whole schedule by hand instead. Its
 ``entangle_time`` argument replaces all entanglement times: an edge that it
-does not list is entangled as soon as both of its nodes are prepared,
-whatever time it had before.
+does not list is entangled as soon as both of its nodes are prepared and the
+edges ordered before it are entangled. ``StimImportIR.to_pattern`` rejects a
+schedule whose entanglement times do not follow the order.
 
 The ``*_to_pattern`` entry points use the default schedule and do not order
 edges. ``result.mpp_legs`` and ``result.mpp_cat_rings`` hold the same values

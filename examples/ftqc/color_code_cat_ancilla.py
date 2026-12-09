@@ -68,25 +68,23 @@ A fault spreads only through the CZ gates applied after it, so a fault
 distance belongs to a CZ order and not to the graph alone. The ``E`` commands
 of a pattern fix that order. The import builds the graph, and the schedule
 chooses the order. ``ir.mpp_legs`` lists the legs of each product and
-``ir.mpp_cat_rings`` the nodes of each ring, and
-``Scheduler.sequence_entanglement`` entangles chains of edges in the given
-order. The example compiles each experiment in these orders:
+``ir.mpp_cat_rings`` the nodes of each ring.
+``Scheduler.order_entanglement`` takes chains of edges that are to be
+entangled in the given order, and ``Scheduler.solve_schedule`` then chooses
+the preparation, entanglement, and measurement times together. The example
+compiles each experiment in these orders:
 
 - ``scheduler``: the default schedule, which leaves the edges of one time
   slice in no particular order.
-- ``targets``, single ancillas only: the default schedule with the legs of
-  each product chained in the order of the ``MPP`` targets. The plaquettes
-  list their qubits in cyclic order.
-- ``ring first`` and ``legs first``, cat ancillas only: the default schedule
-  with the three edges of each cat node chained, its two ring edges before or
-  after its leg. Both need ``prepare_earlier=True``, because the default
-  schedule prepares some nodes after the time slice in which a chain
-  entangles them.
-- ``sorted`` and ``random``: every node prepared first, then one CZ per time
-  slice in sorted or shuffled edge order.
+- ``targets``, single ancillas only: the legs of each product chained in the
+  order of the ``MPP`` targets. The plaquettes list their qubits in cyclic
+  order.
+- ``ring first`` and ``legs first``, cat ancillas only: the three edges of
+  each cat node chained, its two ring edges before or after its leg.
 
-Two edges are ordered only when they are in different time slices, so every
-chain lengthens the schedule.
+Two edges are ordered only when they are in different time slices, so a
+chain of edges that the default schedule entangles in one slice lengthens
+the schedule.
 
 The single-ancilla values below belong to the orders tried here. Gate
 schedules chosen per plaquette color avoid the harmful hook errors in the
@@ -117,8 +115,11 @@ With single ancillas the fault distance is 2 and 3. With cat ancillas it is
 the cat circuits are back at 2 and 3.
 
 The cat circuits take up to twice as many time slices as the single-ancilla
-ones in the default schedule, and each chain of edges adds more. The noise
-here has no idle term, so this cost does not enter the fault distance.
+ones in the default schedule. Ordering edges adds time slices. With single
+ancillas the target order adds one slice per leg of the largest plaquette
+after the first: 3 at distance 3 and 5 at distance 5. With cat ancillas the
+chained edges of the cat nodes add one or two. The noise here has no idle
+term, so this cost does not enter the fault distance.
 
 A flag check detects one fault per ring. Two faults on the same ring can
 cancel in its flag and leave an error on several legs of that plaquette. At
@@ -135,14 +136,7 @@ import matplotlib.pyplot as plt
 from graphqomb.stim_glue import CAT_FLAG_TAG, flag_detector_indices, stim_circuit_to_ir, stim_circuit_to_pattern
 
 if TYPE_CHECKING or __package__:
-    from ._support.color_code import (
-        cat_node_chains,
-        memory_circuit,
-        noisy_circuit,
-        pattern_with_cz_order,
-        random_cz_order,
-        triangular_color_code,
-    )
+    from ._support.color_code import cat_node_chains, memory_circuit, noisy_circuit, triangular_color_code
     from ._support.color_code_layout import plot_product_layer
     from ._support.fault_distance import drop_detectors, fault_distance_bounds
 else:
@@ -150,8 +144,6 @@ else:
         cat_node_chains,
         memory_circuit,
         noisy_circuit,
-        pattern_with_cz_order,
-        random_cz_order,
         triangular_color_code,
     )
     from _support.color_code_layout import plot_product_layer  # ruff:ignore[import-private-name]
@@ -168,7 +160,6 @@ if TYPE_CHECKING:
 DISTANCES = (3, 5)
 KINDS: tuple[Literal["single", "cat"], ...] = ("single", "cat")
 ROUNDS = 3
-RANDOM_ORDERS = 1
 
 # %%
 # Every plaquette of the triangular color code is an X check and a Z check.
@@ -212,13 +203,11 @@ print("ring of record 0:", ir.mpp_cat_rings[0])
 
 
 # %%
-# Order chains of edges in the default schedule, then lower the graph to a pattern.
-def sequenced(
-    ir: "StimImportIR", chains: "Iterable[Sequence[tuple[int, int]]]", *, prepare_earlier: bool = False
-) -> "Pattern":
+# Give the scheduler chains of edges to entangle in order, solve the schedule, and lower the graph to a pattern.
+def ordered(ir: "StimImportIR", chains: "Iterable[Sequence[tuple[int, int]]]") -> "Pattern":
     scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(chains)
     scheduler.solve_schedule()
-    scheduler.sequence_entanglement(chains, prepare_earlier=prepare_earlier)
     return ir.to_pattern(scheduler).pattern
 
 
@@ -228,14 +217,10 @@ def noisy_circuits(source: "stim.Circuit", kind: Literal["single", "cat"]) -> di
     ir = stim_circuit_to_ir(source, mpp_ancilla=kind)
     patterns = {"scheduler": stim_circuit_to_pattern(source, mpp_ancilla=kind).pattern}
     if kind == "single":
-        patterns["targets"] = sequenced(ir, ir.mpp_legs.values())
+        patterns["targets"] = ordered(ir, ir.mpp_legs.values())
     else:
-        patterns["ring first"] = sequenced(ir, cat_node_chains(ir, legs_first=False), prepare_earlier=True)
-        patterns["legs first"] = sequenced(ir, cat_node_chains(ir, legs_first=True), prepare_earlier=True)
-    orders = {"sorted": sorted(ir.graph.edges)}
-    orders.update({f"random {seed}": random_cz_order(ir, seed) for seed in range(RANDOM_ORDERS)})
-    for name, order in orders.items():
-        patterns[name] = pattern_with_cz_order(ir, order)
+        patterns["ring first"] = ordered(ir, cat_node_chains(ir, legs_first=False))
+        patterns["legs first"] = ordered(ir, cat_node_chains(ir, legs_first=True))
     return {name: noisy_circuit(pattern) for name, pattern in patterns.items()}
 
 
@@ -256,8 +241,10 @@ def row(label: str, values: dict[str, str]) -> str:
 for distance, source in sources.items():
     single = noisy_circuits(source, "single")
     cat = noisy_circuits(source, "cat")
-    flags = flag_detector_indices(cat["sorted"], CAT_FLAG_TAG)
-    print(f"d={distance}: {len(flags)} of {cat['sorted'].num_detectors} detectors of the cat circuit are flag checks")
+    flags = flag_detector_indices(cat["scheduler"], CAT_FLAG_TAG)
+    print(
+        f"d={distance}: {len(flags)} of {cat['scheduler'].num_detectors} detectors of the cat circuit are flag checks"
+    )
     print(" time slices")
     for label, circuits in (("single", single), ("cat", cat)):
         print(row(label, {name: str(circuit.num_ticks) for name, circuit in circuits.items()}))
