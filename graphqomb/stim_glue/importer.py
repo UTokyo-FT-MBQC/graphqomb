@@ -22,7 +22,7 @@ import stim
 
 from graphqomb.circuit import Circuit, CircuitScheduleStrategy, _circuit2graph_context, _validate_schedule_strategy
 from graphqomb.common import Axis, AxisMeasBasis, Initialization, Sign
-from graphqomb.feedforward import Feedforward
+from graphqomb.feedforward import Feedforward, pauli_simplification
 from graphqomb.gates import CZ, J
 from graphqomb.graphstate import GraphState, compose_into, odd_neighbors
 from graphqomb.qeccode import StabilizerGraphStateBuildResult, YFoliation, build_graph_state
@@ -42,6 +42,7 @@ from graphqomb.stim_glue._parse import (
     pauli_products_commute,
     plain_qubit_target,
     record_targets_to_absolute_indices,
+    remap_qubit_target,
     stim_mpp_extraction_from_records,
 )
 from graphqomb.stim_glue._t_gates import T_ANGLES, inject_t_measurements
@@ -57,6 +58,12 @@ if TYPE_CHECKING:
 
 
 _PAULI_PRODUCT_MEASUREMENT_GATES = frozenset({"MPP", *PAIR_MEASUREMENT_AXES})
+CAT_FLAG_TAG = "graphqomb.cat_flag"
+"""Detector tag of the flag checks added by ``mpp_ancilla="cat"``."""
+# A product with fewer legs cannot spread one ancilla fault over two data wires.
+_MIN_CAT_LEGS = 3
+# ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]`` override mpp_ancilla for one instruction.
+_MPP_ANCILLA_TAG_PREFIX = "ancilla="
 _FEEDBACK_AXES = {
     ("CX", 0): Axis.X,
     ("CY", 0): Axis.Y,
@@ -66,6 +73,50 @@ _FEEDBACK_AXES = {
     ("YCZ", 1): Axis.Y,
 }
 _CONTROLLED_PAULI_GATES = frozenset(name for name, _position in _FEEDBACK_AXES)
+
+
+@dataclass(frozen=True)
+class MppCatRing:
+    r"""Ring of graph nodes that measures one Pauli product imported with a cat ancilla.
+
+    Attributes
+    ----------
+    cat_nodes : `tuple`\[`int`, ...\]
+        Cat nodes :math:`a_1, \dots, a_w` in the order of the product's
+        targets. Cat node i is the ancilla node of leg i of the product, and
+        the last one is the record node of the product.
+    connectors : `tuple`\[`int`, ...\]
+        Connectors :math:`c_1, \dots, c_w`. Connector i joins cat node i to
+        cat node i + 1, and the last one closes the ring by joining the last
+        cat node to the first.
+    """
+
+    cat_nodes: tuple[int, ...]
+    connectors: tuple[int, ...]
+
+    @property
+    def flag_node(self) -> int:
+        """Closing connector, whose corrected record is the flag check of the product."""
+        return self.connectors[-1]
+
+    @property
+    def edges(self) -> tuple[tuple[int, int], ...]:
+        r"""Graph edges of the ring, going around it from the first cat node.
+
+        Returns
+        -------
+        `tuple`\[`tuple`\[`int`, `int`\], ...\]
+            :math:`(a_1, c_1), (c_1, a_2), \dots, (a_w, c_w), (c_w, a_1)`.
+        """
+        count = len(self.cat_nodes)
+        return tuple(
+            edge
+            for position, connector in enumerate(self.connectors)
+            for edge in (
+                (self.cat_nodes[position], connector),
+                (connector, self.cat_nodes[(position + 1) % count]),
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -109,6 +160,13 @@ class StimImportResult:
     preparation_gates : `dict`\[`int`, `str`\]
         Gates preparing scheduled magic resources of injection T lowering, to
         pass to `clifft_compile`. Empty otherwise.
+    mpp_legs : `dict`\[`int`, `tuple`\[`tuple`\[`int`, `int`\], ...\]\]
+        Absolute source measurement record of each Pauli product to its legs,
+        as ``(ancilla node, data node)`` edges in the order of the product's
+        targets; see `StimImportIR`.
+    mpp_cat_rings : `dict`\[`int`, `MppCatRing`\]
+        Absolute source measurement record of each Pauli product measured
+        through a cat ring to that ring; see `StimImportIR`.
     """
 
     pattern: Pattern
@@ -119,6 +177,8 @@ class StimImportResult:
     stim_to_final_qubit: dict[int, int]
     record_to_node: dict[int, int] = field(default_factory=dict)
     preparation_gates: dict[int, str] = field(default_factory=dict)
+    mpp_legs: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    mpp_cat_rings: dict[int, MppCatRing] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -150,6 +210,19 @@ class StimImportIR:
         Scheduled magic-resource gates to pass to `clifft_compile`.
     measurement_order : `tuple`\[`tuple`\[`int`, `int`\], ...\]
         Probe-before-magic dependencies added by `make_scheduler` to limit magic resources.
+    mpp_legs : `dict`\[`int`, `tuple`\[`tuple`\[`int`, `int`\], ...\]\]
+        Absolute source measurement record of each Pauli product to its legs,
+        in the order of the product's targets. A leg is the graph edge
+        ``(ancilla node, data node)`` that couples the product to one data
+        wire; a Y factor under Type I foliation has a Z leg followed by an X
+        leg. With a single ancilla every leg starts at the record node. With a
+        cat ancilla each leg starts at its own cat node, and the last cat node
+        is the record node. The import does not order the legs; pass them to
+        `Scheduler.order_entanglement` as chains before solving the schedule.
+    mpp_cat_rings : `dict`\[`int`, `MppCatRing`\]
+        Absolute source measurement record of each Pauli product measured
+        through a cat ring to the cat nodes and connectors of that ring. A
+        product measured through a single ancilla has no entry.
     """
 
     graph: GraphState
@@ -162,6 +235,8 @@ class StimImportIR:
     record_to_node: dict[int, int]
     preparation_gates: dict[int, str]
     measurement_order: tuple[tuple[int, int], ...]
+    mpp_legs: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    mpp_cat_rings: dict[int, MppCatRing] = field(default_factory=dict)
 
     def make_scheduler(self) -> Scheduler:
         """Construct an unsolved scheduler including injection measurement order.
@@ -220,6 +295,8 @@ def _wrap_pattern(ir: StimImportIR, pattern: Pattern) -> StimImportResult:
         stim_to_final_qubit=ir.stim_to_final_qubit,
         record_to_node=ir.record_to_node,
         preparation_gates=ir.preparation_gates,
+        mpp_legs=ir.mpp_legs,
+        mpp_cat_rings=ir.mpp_cat_rings,
     )
 
 
@@ -231,6 +308,11 @@ class _Fragment:
     feedback_targets: tuple[_FeedbackTarget, ...] = ()
     mpp_extractions: tuple[StimMppExtraction, ...] = ()
     zflow: dict[int, set[int]] = field(default_factory=dict)
+    # Record index of each Pauli product measured through a cat ring -> that ring.
+    # The corrected record of each closing connector is a parity check.
+    cat_rings: dict[int, MppCatRing] = field(default_factory=dict)
+    # Record index of each Pauli product -> its (ancilla node, data node) legs in target order.
+    mpp_legs: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -246,6 +328,7 @@ class _ImportContext:
     # Inverse of detector_record_indices: record index -> detectors referencing it.
     detectors_by_record: Mapping[int, Sequence[int]] = field(default_factory=dict)
     allow_t: bool = False
+    mpp_ancilla: Literal["single", "cat"] = "single"
 
 
 @dataclass(frozen=True)
@@ -317,6 +400,7 @@ def stim_file_to_ir(
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
+    mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
 ) -> StimImportIR:
     """Import a supported Stim file without scheduling; see `stim_circuit_to_ir`.
@@ -330,6 +414,7 @@ def stim_file_to_ir(
         Path(path).read_text(encoding="utf-8"),
         coord_dims=coord_dims,
         y_foliation=y_foliation,
+        mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
     )
 
@@ -339,6 +424,7 @@ def stim_text_to_ir(
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
+    mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
 ) -> StimImportIR:
     """Import supported Stim text without scheduling; see `stim_circuit_to_ir`.
@@ -352,6 +438,7 @@ def stim_text_to_ir(
         stim.Circuit(text),
         coord_dims=coord_dims,
         y_foliation=y_foliation,
+        mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
     )
 
@@ -361,6 +448,7 @@ def stim_circuit_to_ir(
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
+    mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
 ) -> StimImportIR:
     """Import a supported Stim circuit without constructing or solving a scheduler.
@@ -377,6 +465,16 @@ def stim_circuit_to_ir(
         Number of source coordinate dimensions, 2 or 3, by default 2.
     y_foliation : `YFoliation`, optional
         Graph construction for Y products, by default ``YFoliation.TYPE_I``.
+    mpp_ancilla : {"single", "cat"}, optional
+        Ancilla of each MPP product. ``"single"`` couples one ancilla to every
+        data leg. ``"cat"`` splits the ancilla of a product with at least three
+        legs into a ring of X-measured cat nodes, one per leg, and adds the
+        closing connector as a parity check tagged `CAT_FLAG_TAG`, so that a
+        single ancilla fault reaches at most one data wire or is flagged.
+        The instruction tags ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]``
+        override it for the products of one instruction. Any other tag is
+        ignored; one that starts with ``ancilla=`` also raises a warning.
+        By default ``"single"``.
     merge_safe_ticks : `bool`, optional
         Merge TICK blocks when their removal preserves import semantics.
 
@@ -390,6 +488,7 @@ def stim_circuit_to_ir(
         circuit,
         coord_dims=coord_dims,
         y_foliation=y_foliation,
+        mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
     )
 
@@ -400,6 +499,7 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
     coord_dims: int = 2,
     schedule_strategy: CircuitScheduleStrategy = CircuitScheduleStrategy.PARALLEL,
     y_foliation: YFoliation = YFoliation.TYPE_I,
+    mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
@@ -421,6 +521,7 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
         coord_dims=coord_dims,
         schedule_strategy=schedule_strategy,
         y_foliation=y_foliation,
+        mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
@@ -433,6 +534,7 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
     coord_dims: int = 2,
     schedule_strategy: CircuitScheduleStrategy = CircuitScheduleStrategy.PARALLEL,
     y_foliation: YFoliation = YFoliation.TYPE_I,
+    mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
@@ -454,6 +556,7 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
         coord_dims=coord_dims,
         schedule_strategy=schedule_strategy,
         y_foliation=y_foliation,
+        mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
@@ -466,6 +569,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     coord_dims: int = 2,
     schedule_strategy: CircuitScheduleStrategy = CircuitScheduleStrategy.PARALLEL,
     y_foliation: YFoliation = YFoliation.TYPE_I,
+    mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
@@ -557,6 +661,22 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     column in each block. wire_to_stim maps those ids back to the original
     circuit ids.
 
+    mpp_ancilla selects the ancilla of each ``MPP`` product. With ``"cat"``,
+    a product with at least three data legs is measured through a ring of
+    X-measured cat nodes, one per leg, and the closing connector of the ring is
+    appended to the parity checks with the tag `CAT_FLAG_TAG`. A single fault
+    on the ancilla side then reaches at most one data wire or flips a flag.
+    Source detectors keep their indices; see `stim_circuit_to_ir`. The tags
+    ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]`` override mpp_ancilla for
+    the products of one instruction.
+
+    The result lists the legs of each product in the order of its targets
+    and the ring of each cat ancilla. The schedule of this function leaves
+    the edges of one time slice in no particular order. To choose the order
+    in which edges are entangled, import with `stim_circuit_to_ir`, give the
+    order to `Scheduler.order_entanglement` before solving the schedule, and
+    lower with `StimImportIR.to_pattern`.
+
     Returns
     -------
     `StimImportResult`
@@ -574,6 +694,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
             circuit,
             coord_dims=coord_dims,
             y_foliation=y_foliation,
+            mpp_ancilla=mpp_ancilla,
             merge_safe_ticks=merge_safe_ticks,
         ),
         schedule_config=schedule_config,
@@ -595,16 +716,20 @@ def _schedule_and_lower(
     return ir.to_pattern(scheduler)
 
 
-def _import_circuit_ir(  # ruff:ignore[too-many-locals]
+def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
     circuit: stim.Circuit,
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
+    mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     t_mode: Literal["measurement", "injection"] | None = None,
 ) -> StimImportIR:
     if coord_dims not in {2, 3}:
         msg = "coord_dims must be 2 or 3."
+        raise ValueError(msg)
+    if mpp_ancilla not in {"single", "cat"}:
+        msg = f"Unknown MPP ancilla kind: {mpp_ancilla!r}."
         raise ValueError(msg)
 
     idealized = _idealize_circuit(circuit.flattened())
@@ -632,6 +757,7 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals]
         detector_tags=annotations.detector_tags,
         logical_observable_record_indices=annotations.logical_observables,
         y_foliation=y_foliation,
+        mpp_ancilla=mpp_ancilla,
         split_wire_ids=frozenset(reset_split.split_to_original),
         detectors_by_record=_detectors_by_record(annotations.detectors),
         allow_t=t_mode is not None,
@@ -649,7 +775,11 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals]
         record_nodes=fragment.record_nodes,
         zero_record_indices=idealized.zero_record_indices,
     )
+    for ring in fragment.cat_rings.values():
+        parity_check_groups.append({ring.flag_node})
+        parity_check_tags.append(CAT_FLAG_TAG)
     xflow, zflow = _flows_with_feedback(fragment, zero_record_indices=idealized.zero_record_indices)
+    _simplify_cat_ring_flow(fragment, xflow, zflow)
     preparation_gates, cflow = (
         inject_t_measurements(fragment.graph, xflow, zflow) if t_mode == "injection" else ({}, {})
     )
@@ -679,6 +809,8 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals]
         record_to_node=fragment.record_nodes,
         preparation_gates=preparation_gates,
         measurement_order=measurement_order,
+        mpp_legs=fragment.mpp_legs,
+        mpp_cat_rings=fragment.cat_rings,
     )
 
 
@@ -847,7 +979,7 @@ def _split_reused_reset_wires(circuit: stim.Circuit) -> _ResetLifetimeSplit:
             continue
         result.append(
             name,
-            [_remap_qubit_target(target, wire_of) for target in instruction.targets_copy()],
+            [remap_qubit_target(target, wire_of) for target in instruction.targets_copy()],
             instruction.gate_args_copy(),
             tag=instruction.tag,
         )
@@ -899,29 +1031,6 @@ def _warn_on_partial_coordinate_coverage(
             "importer cannot inherit the original qubit's coordinates."
         )
         warnings.warn(msg, stacklevel=3)
-
-
-def _remap_qubit_target(target: stim.GateTarget, wire_of: Mapping[int, int]) -> stim.GateTarget | int:
-    """Map one Stim gate target onto its current wire id.
-
-    Returns
-    -------
-    ``stim.GateTarget`` | `int`
-        Remapped target, or the unchanged non-qubit target.
-    """
-    qubit_value = target.qubit_value
-    if qubit_value is None:
-        return target
-    wire = wire_of.get(int(qubit_value), int(qubit_value))
-    if target.pauli_type == "X":
-        return stim.target_x(wire, invert=target.is_inverted_result_target)
-    if target.pauli_type == "Y":
-        return stim.target_y(wire, invert=target.is_inverted_result_target)
-    if target.pauli_type == "Z":
-        return stim.target_z(wire, invert=target.is_inverted_result_target)
-    if target.is_inverted_result_target:
-        return stim.target_inv(wire)
-    return wire
 
 
 @dataclass
@@ -1404,7 +1513,7 @@ def _append_ideal_pauli_measurements(
     instruction: stim.CircuitInstruction,
 ) -> None:
     if instruction.name == "MPP":
-        circuit.append("MPP", instruction.targets_copy())
+        circuit.append("MPP", instruction.targets_copy(), tag=instruction.tag)
         return
 
     targets = instruction.targets_copy()
@@ -1429,7 +1538,7 @@ def _append_ideal_pauli_measurements(
                     plain_qubit_target(target, instruction.name),
                 )
             )
-        circuit.append("MPP", product_targets)
+        circuit.append("MPP", product_targets, tag=instruction.tag)
 
 
 def _fragments_from_blocks(  # ruff:ignore[too-many-locals]
@@ -1856,9 +1965,13 @@ def _mpp_fragment(
     stim_to_qubit: Mapping[int, int],
     context: _ImportContext,
 ) -> _Fragment:
-    signed_products = tuple(
-        product for analyzed in block for product in mpp_targets_to_signed_products(analyzed.instruction.targets_copy())
-    )
+    signed_products: list[tuple[PauliSupport, Sign]] = []
+    cat_rows: set[int] = set()
+    for analyzed in block:
+        products = mpp_targets_to_signed_products(analyzed.instruction.targets_copy())
+        if _mpp_ancilla_kind(analyzed.instruction.tag, context.mpp_ancilla) == "cat":
+            cat_rows.update(range(len(signed_products), len(signed_products) + len(products)))
+        signed_products.extend(products)
     supports = tuple(support for support, _sign in signed_products)
     # `stim_mpp_extraction_from_records` keeps the product order, so product i
     # becomes stabilizer row i and therefore ancilla node `ancilla_nodes[i]`.
@@ -1890,6 +2003,7 @@ def _mpp_fragment(
         extraction,
         record_indices=record_indices,
         negative_rows=negative_rows,
+        cat_rows=cat_rows,
         z_base=z_base,
         io_stim_ids=io_stim_ids,
         stim_to_qubit=stim_to_qubit,
@@ -1900,7 +2014,36 @@ def _mpp_fragment(
         xflow=fragment.xflow,
         record_nodes=fragment.record_nodes,
         mpp_extractions=(extraction,),
+        cat_rings=fragment.cat_rings,
+        mpp_legs=fragment.mpp_legs,
     )
+
+
+def _mpp_ancilla_kind(tag: str, default: Literal["single", "cat"]) -> Literal["single", "cat"]:
+    r"""Return the ancilla kind a Pauli-product instruction asks for with its tag.
+
+    Only the whole tags ``ancilla=cat`` and ``ancilla=single`` name a kind.
+    Stim tags are free text that other tools also write, so any other tag
+    keeps default. One that starts with ``ancilla=`` is probably meant for
+    this importer and also raises a warning.
+
+    Returns
+    -------
+    `typing.Literal`\["single", "cat"\]
+        The kind named by the tag, or default.
+    """
+    if tag == _MPP_ANCILLA_TAG_PREFIX + "single":
+        return "single"
+    if tag == _MPP_ANCILLA_TAG_PREFIX + "cat":
+        return "cat"
+    if tag.startswith(_MPP_ANCILLA_TAG_PREFIX):
+        msg = (
+            f"The tag {tag!r} of a Pauli-product measurement names no ancilla kind; only 'ancilla=cat' and "
+            f"'ancilla=single' do. Its products use mpp_ancilla={default!r}."
+        )
+        # Reported at the public import function, as the coordinate warning is.
+        warnings.warn(msg, stacklevel=5)
+    return default
 
 
 def _validate_commuting_mpp_supports(supports: Sequence[PauliSupport]) -> None:
@@ -1927,6 +2070,7 @@ def _mpp_graph_fragment(  # ruff:ignore[too-many-arguments]
     *,
     record_indices: Sequence[int],
     negative_rows: AbstractSet[int],
+    cat_rows: AbstractSet[int],
     z_base: int,
     io_stim_ids: set[int],
     stim_to_qubit: Mapping[int, int],
@@ -1957,11 +2101,152 @@ def _mpp_graph_fragment(  # ruff:ignore[too-many-arguments]
     if len(record_indices) != len(result.ancilla_nodes):
         msg = "Imported MPP record count does not match the generated ancilla-node count."
         raise ValueError(msg)
+    cat_rings: dict[int, MppCatRing] = {}
+    mpp_legs: dict[int, tuple[tuple[int, int], ...]] = {}
+    legs_by_row = _legs_in_target_order(result, extraction)
+    # `GraphState.coordinates` copies every coordinate. A ring reads only those of its own
+    # ancilla and data nodes, which no other ring moves, so one copy serves the whole block.
+    coordinates = result.graph.coordinates if cat_rows else {}
+    for row in sorted(result.ancilla_nodes):
+        ancilla = result.ancilla_nodes[row]
+        legs = legs_by_row[row]
+        leg_ancillas: Sequence[int] = [ancilla] * len(legs)
+        if row in cat_rows and len(legs) >= _MIN_CAT_LEGS:
+            ring = _split_ancilla_into_cat(result.graph, ancilla, legs, xflow, coordinates)
+            cat_rings[record_indices[row]] = ring
+            leg_ancillas = ring.cat_nodes
+        mpp_legs[record_indices[row]] = tuple(zip(leg_ancillas, legs, strict=True))
     return _Fragment(
         graph=result.graph,
         xflow=xflow,
         record_nodes={record_indices[row]: node for row, node in result.ancilla_nodes.items()},
+        cat_rings=cat_rings,
+        mpp_legs=mpp_legs,
     )
+
+
+def _legs_in_target_order(
+    result: StabilizerGraphStateBuildResult, extraction: StimMppExtraction
+) -> dict[int, list[int]]:
+    r"""List the data nodes joined to each product ancilla in the order of the product's targets.
+
+    A target with several legs, a Y factor under Type I foliation, lists them
+    from the lower data layer up, so its Z leg precedes its X leg.
+
+    Returns
+    -------
+    `dict`\[`int`, `list`\[`int`\]\]
+        Stabilizer row to the data nodes of its legs.
+    """
+    nodes_by_column: dict[int, list[int]] = {}
+    for (column, _layer), node in sorted(result.data_nodes.items()):
+        nodes_by_column.setdefault(column, []).append(node)
+    legs_by_row: dict[int, list[int]] = {}
+    for row, ancilla in result.ancilla_nodes.items():
+        neighbors = result.graph.neighbors(ancilla)
+        legs_by_row[row] = [
+            node
+            for stim_id, _pauli in extraction.supports[row]
+            for node in nodes_by_column[extraction.stim_to_column[stim_id]]
+            if node in neighbors
+        ]
+    return legs_by_row
+
+
+def _split_ancilla_into_cat(
+    graph: GraphState,
+    ancilla: int,
+    legs: Sequence[int],
+    xflow: dict[int, set[int]],
+    coordinates: Mapping[int, tuple[float, ...]],
+) -> MppCatRing:
+    r"""Replace a product ancilla by a ring of cat nodes, one per data leg.
+
+    legs lists the data nodes joined to the ancilla in the order of the
+    product's targets. The ancilla becomes a teleportation wire
+    :math:`a_1 - c_1 - a_2 - \cdots - a_w` of X-measured nodes. Cat node
+    :math:`a_i` keeps leg i, connector :math:`c_i` joins :math:`a_i` to
+    :math:`a_{i+1}`, and the original ancilla is the last cat node
+    :math:`a_w`, so its basis, its edges to other ancillas, and its record
+    node are unchanged. The wire flow :math:`a_i \to c_i \to a_{i+1}` makes
+    the corrected record of :math:`a_w` the parity of all cat outcomes. A
+    closing connector :math:`c_w` between :math:`a_w` and :math:`a_1` has a
+    deterministic corrected record, which flags a single fault on the wire.
+    A fault on a cat node then reaches at most one data leg.
+    `_simplify_cat_ring_flow` later removes the corrections of the wire flow
+    that change no outcome.
+
+    coordinates holds the coordinates of the ancilla and of its data nodes
+    before the split. Every cat node, the original ancilla included, is
+    placed halfway between the coordinate of the ancilla and its data node.
+    Connector :math:`c_i` is placed a third of the way from :math:`a_i` to
+    the next cat node, so two connectors that cross the ring do not share a
+    coordinate. Nodes without the coordinates this needs get none, and the
+    ancilla then keeps its own.
+
+    Returns
+    -------
+    `MppCatRing`
+        The cat node of each leg and the connectors, the last of which closes the ring.
+    """
+    x_basis = AxisMeasBasis(Axis.X, Sign.PLUS)
+
+    def between(
+        start: tuple[float, ...] | None, end: tuple[float, ...] | None, fraction: float
+    ) -> tuple[float, ...] | None:
+        if start is None or end is None or len(start) != len(end):
+            return None
+        return tuple(s + fraction * (e - s) for s, e in zip(start, end, strict=True))
+
+    positions = [between(coordinates.get(ancilla), coordinates.get(leg), 0.5) for leg in legs]
+    cat_nodes: list[int] = []
+    for leg, coordinate in zip(legs[:-1], positions, strict=False):
+        cat_node = graph.add_node(coordinate=coordinate)
+        graph.assign_meas_basis(cat_node, x_basis)
+        graph.remove_edge(ancilla, leg)
+        graph.add_edge(cat_node, leg)
+        cat_nodes.append(cat_node)
+    cat_nodes.append(ancilla)
+    if positions[-1] is not None:
+        graph.set_coordinate(ancilla, positions[-1])
+    connectors: list[int] = []
+    for position, left in enumerate(cat_nodes):
+        following = (position + 1) % len(cat_nodes)
+        right = cat_nodes[following]
+        connector = graph.add_node(coordinate=between(positions[position], positions[following], 1 / 3))
+        graph.assign_meas_basis(connector, x_basis)
+        graph.add_edge(connector, left)
+        graph.add_edge(connector, right)
+        connectors.append(connector)
+    for position, cat_node in enumerate(cat_nodes[:-1]):
+        xflow[cat_node] = {connectors[position]}
+        xflow[connectors[position]] = {cat_nodes[position + 1]}
+    return MppCatRing(cat_nodes=tuple(cat_nodes), connectors=tuple(connectors))
+
+
+def _simplify_cat_ring_flow(fragment: _Fragment, xflow: dict[int, set[int]], zflow: dict[int, set[int]]) -> None:
+    r"""Remove the corrections of the cat-ring wire flows that change no outcome.
+
+    The wire flow corrects X on X-measured ring nodes. Such a correction does
+    nothing, but counted as a dependency it orders a cat node before the data
+    node of the next leg. For an X-leg cat node followed by a Z leg this
+    closes a cycle with the data wires, as for the products ``X0*Z1*Z2`` and
+    ``X1*Z0*Z3``. `pauli_simplification` removes these corrections. The ring
+    then orders its measurements only where an outcome flips a later one:
+    :math:`a_i` before :math:`a_{i+1}`, and :math:`c_i` before
+    :math:`c_{i+1}` and the data node of leg :math:`i+1`.
+
+    Only the wire-flow entries are simplified, in place. The feedforward of
+    the data wires and of the measurement records is left as it is.
+    """
+    sources = {node for ring in fragment.cat_rings.values() for node in (*ring.cat_nodes[:-1], *ring.connectors[:-1])}
+    if not sources:
+        return
+    simplified_x, simplified_z = pauli_simplification(
+        fragment.graph, {node: xflow[node] for node in sources}, {node: zflow[node] for node in sources}
+    )
+    xflow.update(simplified_x)
+    zflow.update(simplified_z)
 
 
 def _add_relocated_io_nodes(
@@ -2022,9 +2307,18 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
     record_nodes = dict(first.record_nodes)
     feedback_targets = list(first.feedback_targets)
     mpp_extractions = list(first.mpp_extractions)
+    cat_rings = dict(first.cat_rings)
+    mpp_legs = dict(first.mpp_legs)
 
     for fragment in fragments[1:]:
         node_map2 = compose_into(graph, fragment.graph)
+        for record_index, ring in fragment.cat_rings.items():
+            cat_rings[record_index] = MppCatRing(
+                cat_nodes=tuple(node_map2[node] for node in ring.cat_nodes),
+                connectors=tuple(node_map2[node] for node in ring.connectors),
+            )
+        for record_index, legs in fragment.mpp_legs.items():
+            mpp_legs[record_index] = tuple((node_map2[ancilla], node_map2[data]) for ancilla, data in legs)
         _merge_flow_into(xflow, _remap_flow(fragment.xflow, node_map2))
         _merge_flow_into(zflow, _remap_flow(fragment.zflow, node_map2))
         record_nodes.update(_remap_record_nodes(fragment.record_nodes, node_map2))
@@ -2038,6 +2332,8 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
         feedback_targets=tuple(feedback_targets),
         mpp_extractions=tuple(mpp_extractions),
         zflow=zflow,
+        cat_rings=cat_rings,
+        mpp_legs=mpp_legs,
     )
 
 
@@ -2076,6 +2372,8 @@ def _apply_single_measurements(
         feedback_targets=fragment.feedback_targets,
         mpp_extractions=fragment.mpp_extractions,
         zflow=fragment.zflow,
+        cat_rings=fragment.cat_rings,
+        mpp_legs=fragment.mpp_legs,
     )
 
 

@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
     from graphqomb.graphstate import BaseGraphState
 
+    Edge = tuple[int, int]
+
 
 class Strategy(Enum):
     """Enumeration for scheduling strategies."""
@@ -91,6 +93,28 @@ def _add_constraints(
                     model.add(node2meas[node] > 0)
                 continue
             model.add(node2prep[neighbor] < node2meas[node])
+
+
+def _add_entangle_order_constraints(
+    model: cp_model.CpModel,
+    entangle_dag: Mapping[Edge, AbstractSet[Edge]],
+    node2prep: Mapping[int, cp_model.IntVar],
+    node2meas: Mapping[int, cp_model.IntVar],
+    max_time: int,
+) -> None:
+    """Give each edge of the entangle DAG an entanglement time and order these times."""
+    edges = set(entangle_dag).union(*entangle_dag.values())
+    edge2ent = {edge: model.new_int_var(0, max_time, f"ent_{edge[0]}_{edge[1]}") for edge in edges}
+    for edge, ent in edge2ent.items():
+        for node in edge:
+            # Within a time slice the order is preparation, entanglement, measurement.
+            if node in node2prep:
+                model.add(node2prep[node] <= ent)
+            if node in node2meas:
+                model.add(ent < node2meas[node])
+    for earlier, later_edges in entangle_dag.items():
+        for later in later_edges:
+            model.add(edge2ent[earlier] < edge2ent[later])
 
 
 def _set_objective(
@@ -200,6 +224,8 @@ def solve_schedule(
     dag: Mapping[int, AbstractSet[int]],
     config: ScheduleConfig,
     timeout: int = 60,
+    *,
+    entangle_dag: Mapping[Edge, AbstractSet[Edge]] | None = None,
 ) -> tuple[dict[int, int], dict[int, int]] | None:
     r"""Solve the scheduling problem for the given graph.
 
@@ -213,18 +239,24 @@ def solve_schedule(
         The scheduling configuration including strategy and constraints.
     timeout : `int`, optional
         Maximum solve time in seconds, by default 60
+    entangle_dag : `collections.abc.Mapping`\[`tuple`\[`int`, `int`\], `collections.abc.Set`\[`tuple`\[`int`, `int`\]\]\] | `None`, optional
+        Entanglement order: each edge to the edges entangled in a later time
+        slice. The returned times leave a slice for every ordered edge;
+        `graphqomb.scheduler.core.Scheduler` derives the entanglement times
+        from them.
 
     Returns
     -------
     `tuple`\[`dict`\[`int`, `int`\], `dict`\[`int`, `int`\]\] | `None`
         A tuple of (prepare_time, measure_time) dictionaries if solved,
         None if no solution found.
-    """
+    """  # ruff:ignore[line-too-long]
     # Construct model
     model = cp_model.CpModel()
 
-    # Determine max_time from config or calculate default
-    max_time = config.max_time if config.max_time is not None else 2 * len(graph.nodes)
+    # Determine max_time from config or calculate default. Each ordered edge can take a slice of its own.
+    ordered_edges = len(set(entangle_dag).union(*entangle_dag.values())) if entangle_dag else 0
+    max_time = config.max_time if config.max_time is not None else 2 * len(graph.nodes) + ordered_edges
 
     # Create variables
     unmeasured_outputs = unmeasured_output_nodes(graph)
@@ -238,6 +270,8 @@ def solve_schedule(
 
     # Add constraints
     _add_constraints(model, graph, dag, node2prep, node2meas)
+    if entangle_dag:
+        _add_entangle_order_constraints(model, entangle_dag, node2prep, node2meas, max_time)
 
     # Set objective
     ctx = _ModelContext(model, graph)

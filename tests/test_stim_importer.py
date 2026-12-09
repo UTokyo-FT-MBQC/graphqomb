@@ -8,17 +8,18 @@ import warnings
 from dataclasses import replace
 from graphlib import TopologicalSorter
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 from scipy.sparse import csr_array
 
-from graphqomb.command import E, M
+from graphqomb.command import TICK, E, M
 from graphqomb.common import Axis, AxisMeasBasis, Sign
 from graphqomb.feedforward import inverse_dag_from_dag
 from graphqomb.graphstate import odd_neighbors
+from graphqomb.noise_model import DepolarizingNoiseModel, MeasurementFlipNoiseModel
 from graphqomb.pattern import is_runnable
 from graphqomb.ptn_format import dumps as ptn_dumps
 from graphqomb.qeccode import StabilizerCode, YFoliation, build_graph_state
@@ -33,7 +34,12 @@ from graphqomb.stim_glue._parse import (
     stim_mpp_extraction_from_records,
 )
 from graphqomb.stim_glue.compiler import stim_compile
-from graphqomb.stim_glue.importer import stim_circuit_to_pattern, stim_file_to_pattern, stim_text_to_pattern
+from graphqomb.stim_glue.importer import (
+    CAT_FLAG_TAG,
+    stim_circuit_to_pattern,
+    stim_file_to_pattern,
+    stim_text_to_pattern,
+)
 
 stim = pytest.importorskip("stim")
 
@@ -42,6 +48,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from numpy.typing import NDArray
+
+    from graphqomb.pattern import Pattern
 
 
 @pytest.mark.parametrize(
@@ -2304,3 +2312,615 @@ def test_stim_ir_rejects_a_scheduler_for_a_different_graph() -> None:
 
     with pytest.raises(ValueError, match="scheduler must belong to this IR's graph"):
         ir.to_pattern(scheduler)
+
+
+@pytest.mark.parametrize("y_foliation", list(YFoliation))
+@pytest.mark.parametrize("num_y", range(4))
+@pytest.mark.parametrize("inverted", [False, True])
+def test_mpp_cat_ancilla_preserves_hermitian_product_sign(y_foliation: YFoliation, num_y: int, inverted: bool) -> None:
+    source = stim.Circuit("RX 0\nR 1")
+    if num_y:
+        source.append("RY", list(range(2, num_y + 2)))
+    product = ("!" if inverted else "") + "X0*Z1" + "".join(f"*Y{q}" for q in range(2, num_y + 2))
+    source += stim.Circuit(f"MPP {product}\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]")
+
+    result = stim_circuit_to_pattern(source, y_foliation=y_foliation, mpp_ancilla="cat")
+    compiled = stim.Circuit(stim_compile(result.pattern))
+
+    # The source detector keeps its index; a product with three or more legs adds one flag check.
+    tags = result.pattern.frame.parity_check_tags
+    assert tags[0] != CAT_FLAG_TAG
+    assert tags[1:] == [CAT_FLAG_TAG] * (num_y > 0)
+    assert compiled.detector_error_model().num_errors == 0
+    expected_detectors, expected_observables = source.reference_detector_and_observable_signs()
+    actual_detectors, actual_observables = compiled.reference_detector_and_observable_signs()
+    assert np.array_equal(actual_detectors[:1], expected_detectors)
+    assert not actual_detectors[1:].any()
+    assert np.array_equal(actual_observables, expected_observables)
+
+
+@pytest.mark.parametrize("y_foliation", [YFoliation.TYPE_I, YFoliation.TYPE_II])
+@pytest.mark.parametrize(
+    "products",
+    [
+        pytest.param(("Z0*Z1*Z2*Z3", "X0*X1*X2*X3"), id="css-pair"),
+        pytest.param(("Y0*Z1*X2", "Y0*X1*Z2"), id="yy-overlap-with-mixed-pair"),
+        pytest.param(("Y0*Y1*Y2*Y3", "Y2*Y3"), id="two-yy-overlaps"),
+        pytest.param(("Z0*X1*Z2", "X0*Z1*Z2*Z3"), id="twisted-ancilla-pair"),
+        pytest.param(("!Y0*Y1*Z2", "Y1*Y2*X0"), id="signed-yy-overlap"),
+        # Each product lists its X factor before a Z factor on the qubit where the other has its X factor.
+        pytest.param(("X0*Z1*Z2", "X1*Z0*Z3"), id="x-before-z-in-both-products"),
+        pytest.param(("X0*Z1*X2*Z3", "Z0*X1*Z2*X3"), id="alternating-products"),
+        pytest.param(("Y1*X4*Z0*Z2", "Z0*Z3*X2*Z1"), id="y-factor-before-z"),
+    ],
+)
+def test_mpp_cat_ancilla_rounds_stay_deterministic(products: tuple[str, ...], y_foliation: YFoliation) -> None:
+    text = _two_round_mpp_circuit(products)
+    result = stim_text_to_pattern(text, y_foliation=y_foliation, mpp_ancilla="cat")
+    compiled = stim.Circuit(stim_compile(result.pattern))
+
+    assert compiled.num_detectors > stim.Circuit(text).num_detectors
+    assert compiled.detector_error_model().num_errors == 0
+    assert not np.asarray(compiled.compile_detector_sampler(seed=11).sample(64)).any()
+
+
+def test_mpp_cat_ancilla_splits_product_into_ring_with_flag() -> None:
+    single = stim_text_to_pattern("MPP Z0*Z1*Z2*Z3")
+    cat = stim_text_to_pattern("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
+    single_graph = single.pattern.frame.graphstate
+    cat_graph = cat.pattern.frame.graphstate
+
+    # Three more cat nodes and four connectors; four legs and eight ring edges replace four legs.
+    assert len(cat_graph.nodes) == len(single_graph.nodes) + 7
+    assert len(cat_graph.edges) == len(single_graph.edges) + 8
+    assert len(single_graph.neighbors(single.record_to_node[0])) == 4
+    assert len(cat_graph.neighbors(cat.record_to_node[0])) == 3
+    assert cat.pattern.frame.parity_check_tags == [CAT_FLAG_TAG]
+    assert single.pattern.frame.parity_check_tags == []
+
+    # Two legs cannot spread a single ancilla fault, so the ancilla is kept.
+    pair = stim_text_to_pattern("MPP Z0*Z1", mpp_ancilla="cat")
+    assert len(pair.pattern.frame.graphstate.nodes) == len(
+        stim_text_to_pattern("MPP Z0*Z1").pattern.frame.graphstate.nodes
+    )
+    assert pair.pattern.frame.parity_check_tags == []
+
+
+def _unflagged_single_fault_signatures(mpp_ancilla: Literal["single", "cat"]) -> set[frozenset[int]]:
+    """Detector sets of single faults after measuring ZZZZ on four |+> qubits.
+
+    Detectors 0, 1, 2 compare the final X readouts of neighboring qubits, so
+    they identify the Z error left on the data up to the measured product.
+    """
+    text = (
+        "RX 0 1 2 3\nTICK\nMPP Z0*Z1*Z2*Z3\nTICK\nMX 0 1 2 3\n"
+        "DETECTOR rec[-4] rec[-3]\nDETECTOR rec[-3] rec[-2]\nDETECTOR rec[-2] rec[-1]"
+    )
+    pattern = stim_text_to_pattern(text, mpp_ancilla=mpp_ancilla).pattern
+    noise = [DepolarizingNoiseModel(p1=1e-3, p2=1e-3), MeasurementFlipNoiseModel(p=1e-3)]
+    compiled = stim.Circuit(stim_compile(pattern, noise_models=noise))
+    flags = {index for index, tag in enumerate(pattern.frame.parity_check_tags) if tag == CAT_FLAG_TAG}
+    signatures: set[frozenset[int]] = set()
+    for instruction in compiled.detector_error_model().flattened():
+        if instruction.type != "error":
+            continue
+        detectors = frozenset(target.val for target in instruction.targets_copy() if target.is_relative_detector_id())
+        if not detectors & flags:
+            signatures.add(detectors)
+    return signatures
+
+
+def test_mpp_cat_ancilla_confines_single_faults_to_one_data_wire() -> None:
+    # Z on one qubit flips the comparisons next to it; these sets are the weight-two errors.
+    two_wire_errors = {frozenset({1}), frozenset({0, 2}), frozenset({0, 1, 2})}
+
+    assert _unflagged_single_fault_signatures("single") & two_wire_errors
+    assert not _unflagged_single_fault_signatures("cat") & two_wire_errors
+
+
+def test_stim_import_rejects_unknown_mpp_ancilla() -> None:
+    with pytest.raises(ValueError, match="Unknown MPP ancilla kind"):
+        stim_text_to_pattern("MPP Z0*Z1*Z2", mpp_ancilla="flag")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+
+def test_mpp_ancilla_tag_selects_the_ancilla_of_one_instruction() -> None:
+    text = "MPP[ancilla=cat] Z0*Z1*Z2*Z3\nTICK\nMPP Z0*Z1*Z2*Z3\nTICK\nMPP[ancilla=single] X0*X1*X2*X3"
+
+    def record_degrees(ir: importer.StimImportIR) -> list[int]:
+        return [len(ir.graph.neighbors(ir.record_to_node[record])) for record in range(3)]
+
+    # A ring leaves the record node one leg and two connectors; a single ancilla keeps four legs.
+    by_default_single = stim_text_to_ir(text)
+    assert record_degrees(by_default_single) == [3, 4, 4]
+    assert by_default_single.feedforward.parity_check_tags == [CAT_FLAG_TAG]
+    by_default_cat = stim_text_to_ir(text, mpp_ancilla="cat")
+    assert record_degrees(by_default_cat) == [3, 3, 4]
+    assert by_default_cat.feedforward.parity_check_tags == [CAT_FLAG_TAG] * 2
+
+
+def test_mpp_ancilla_tag_applies_per_instruction_inside_one_block() -> None:
+    ir = stim_text_to_ir("MPP[ancilla=cat] Z0*Z1*Z2 Z3*Z4*Z5\nMPP Z6*Z7*Z8\nMPP[unrelated] Z9*Z10*Z11")
+
+    assert [len(ir.graph.neighbors(ir.record_to_node[record])) for record in range(4)] == [3, 3, 3, 3]
+    assert [len({ancilla for ancilla, _ in ir.mpp_legs[record]}) for record in range(4)] == [3, 3, 1, 1]
+    assert ir.feedforward.parity_check_tags == [CAT_FLAG_TAG] * 2
+
+
+@pytest.mark.parametrize("tag", ["ancilla=flag", "ancilla=q7", "ancilla=cat,round=2", "ancilla=", "ancilla=Cat"])
+@pytest.mark.parametrize("mpp_ancilla", ["single", "cat"])
+def test_mpp_tag_naming_no_ancilla_kind_warns_and_keeps_the_import_option(
+    tag: str, mpp_ancilla: Literal["single", "cat"]
+) -> None:
+    with pytest.warns(UserWarning, match="names no ancilla kind"):
+        ir = stim_text_to_ir(f"MPP[{tag}] Z0*Z1*Z2", mpp_ancilla=mpp_ancilla)
+
+    assert set(ir.mpp_cat_rings) == ({0} if mpp_ancilla == "cat" else set())
+
+
+def test_pair_measurement_tag_naming_no_ancilla_kind_is_imported() -> None:
+    with pytest.warns(UserWarning, match="names no ancilla kind"):
+        ir = stim_text_to_ir("MXX[ancilla=q7] 0 1")
+
+    assert set(ir.record_to_node) == {0}
+
+
+def test_mpp_tag_without_the_ancilla_prefix_is_ignored_silently() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ir = stim_text_to_ir("MPP[round=2] Z0*Z1*Z2\nMPP[my_ancilla=cat] Z3*Z4*Z5", mpp_ancilla="cat")
+
+    assert set(ir.mpp_cat_rings) == {0, 1}
+
+
+def test_mpp_ancilla_tag_on_every_instruction_matches_the_import_option() -> None:
+    products = "Z2*Z0*Z1*Z3 X0*X1*X2*X3"
+    tagged = stim_text_to_ir(f"MPP[ancilla=cat] {products}")
+    option = stim_text_to_ir(f"MPP {products}", mpp_ancilla="cat")
+
+    assert tagged.graph.nodes == option.graph.nodes
+    assert tagged.graph.edges == option.graph.edges
+    assert {node: (basis.plane, basis.angle) for node, basis in tagged.graph.meas_bases.items()} == {
+        node: (basis.plane, basis.angle) for node, basis in option.graph.meas_bases.items()
+    }
+    assert tagged.mpp_legs == option.mpp_legs
+    assert tagged.feedforward.xflow == option.feedforward.xflow
+    assert tagged.feedforward.parity_check_group == option.feedforward.parity_check_group
+    assert tagged.feedforward.parity_check_tags == option.feedforward.parity_check_tags == [CAT_FLAG_TAG] * 2
+
+
+def _leg_qubits(ir: importer.StimImportIR, record: int) -> list[int]:
+    """Stim qubit of each leg's data node, read from ``QUBIT_COORDS(q, 0) q``."""
+    return [round(ir.graph.coordinates[data][0]) for _, data in ir.mpp_legs[record]]
+
+
+_LINE_COORDS = "\n".join(f"QUBIT_COORDS({qubit}, 0) {qubit}" for qubit in range(4)) + "\n"
+
+
+def test_mpp_legs_follow_the_target_order() -> None:
+    ir = stim_text_to_ir(_LINE_COORDS + "MPP Z2*Z0*Z3*Z1 X1*X3\nMXX 3 0")
+
+    assert _leg_qubits(ir, 0) == [2, 0, 3, 1]
+    assert _leg_qubits(ir, 1) == [1, 3]
+    assert _leg_qubits(ir, 2) == [3, 0]
+    for record in range(3):
+        ancilla = ir.record_to_node[record]
+        assert [node for node, _ in ir.mpp_legs[record]] == [ancilla] * len(ir.mpp_legs[record])
+        assert {data for _, data in ir.mpp_legs[record]} <= ir.graph.neighbors(ancilla)
+
+
+def test_mpp_legs_of_a_y_factor_are_its_z_leg_then_its_x_leg() -> None:
+    type_i = stim_text_to_ir(_LINE_COORDS + "MPP Z2*Y1*X0")
+    assert _leg_qubits(type_i, 0) == [2, 1, 1, 0]
+    z_leg, x_leg = (data for _, data in type_i.mpp_legs[0][1:3])
+    assert type_i.graph.coordinates[z_leg][2] < type_i.graph.coordinates[x_leg][2]
+
+    type_ii = stim_text_to_ir(_LINE_COORDS + "MPP Z2*Y1*X0", y_foliation=YFoliation.TYPE_II)
+    assert _leg_qubits(type_ii, 0) == [2, 1, 0]
+
+
+def test_mpp_cat_ring_follows_the_target_order() -> None:
+    ir = stim_text_to_ir(_LINE_COORDS + "MPP[ancilla=cat] Z2*Z0*Z3*Z1")
+    graph = ir.graph
+    cat_nodes = [node for node, _ in ir.mpp_legs[0]]
+
+    assert _leg_qubits(ir, 0) == [2, 0, 3, 1]
+    assert len(set(cat_nodes)) == 4
+    assert cat_nodes[-1] == ir.record_to_node[0]
+    for cat_node, data in ir.mpp_legs[0]:
+        assert data in graph.neighbors(cat_node)
+    # Cat nodes of neighboring targets share a connector; the others share nothing.
+    for position, cat_node in enumerate(cat_nodes):
+        assert len(graph.neighbors(cat_node) & graph.neighbors(cat_nodes[(position + 1) % 4])) == 1
+        assert not graph.neighbors(cat_node) & graph.neighbors(cat_nodes[(position + 2) % 4])
+
+
+def test_mpp_legs_stay_valid_across_composed_blocks() -> None:
+    ir = stim_text_to_ir(_LINE_COORDS + "R 0 1 2 3\nTICK\nMPP Z0*Z1*Z2\nTICK\nH 0\nTICK\nMPP[ancilla=cat] Z3*Z2*Z1")
+
+    assert _leg_qubits(ir, 0) == [0, 1, 2]
+    assert _leg_qubits(ir, 1) == [3, 2, 1]
+    edges = {frozenset(edge) for edge in ir.graph.edges}
+    assert all(frozenset(leg) in edges for legs in ir.mpp_legs.values() for leg in legs)
+    assert ir.mpp_legs[1][-1][0] == ir.record_to_node[1]
+
+
+def test_mpp_cat_rings_list_the_cat_nodes_and_connectors_in_ring_order() -> None:
+    ir = stim_text_to_ir(_LINE_COORDS + "MPP[ancilla=cat] Z2*Z0*Z3*Z1")
+    graph = ir.graph
+    ring = ir.mpp_cat_rings[0]
+
+    assert ring.cat_nodes == tuple(node for node, _ in ir.mpp_legs[0])
+    assert len(set(ring.connectors)) == 4
+    for position, connector in enumerate(ring.connectors):
+        assert graph.neighbors(connector) == {ring.cat_nodes[position], ring.cat_nodes[(position + 1) % 4]}
+    # The closing connector is the flag check of the product.
+    assert ring.flag_node == ring.connectors[-1]
+    assert ir.feedforward.parity_check_group == [{ring.flag_node}]
+    assert ir.feedforward.parity_check_tags == [CAT_FLAG_TAG]
+    # The ring edges go around the ring from the first cat node and are the edges of the connectors.
+    first, second = ring.cat_nodes[:2]
+    assert ring.edges[:3] == ((first, ring.connectors[0]), (ring.connectors[0], second), (second, ring.connectors[1]))
+    assert ring.edges[-1] == (ring.flag_node, first)
+    assert len(ring.edges) == 8
+    assert {frozenset(edge) for edge in ring.edges} == {
+        frozenset(edge) for edge in graph.edges if set(edge) & set(ring.connectors)
+    }
+
+
+def test_mpp_cat_rings_have_no_entry_for_a_single_ancilla() -> None:
+    ir = stim_text_to_ir("MPP[ancilla=cat] Z0*Z1*Z2 Z3*Z4\nMPP Z6*Z7*Z8")
+
+    assert set(ir.mpp_legs) == {0, 1, 2}
+    assert set(ir.mpp_cat_rings) == {0}
+    assert stim_text_to_ir("MPP Z0*Z1*Z2").mpp_cat_rings == {}
+
+
+# Qubits 0 to 3 go around a square.
+_SQUARE_COORDS = "QUBIT_COORDS(0, 2) 0\nQUBIT_COORDS(2, 2) 1\nQUBIT_COORDS(2, 0) 2\nQUBIT_COORDS(0, 0) 3\n"
+
+
+def test_cat_nodes_lie_halfway_between_the_single_ancilla_and_their_data_nodes() -> None:
+    single = stim_text_to_ir(_SQUARE_COORDS + "MPP Z0*Z1*Z2*Z3")
+    center = np.array(single.graph.coordinates[single.record_to_node[0]])
+    ir = stim_text_to_ir(_SQUARE_COORDS + "MPP[ancilla=cat] Z0*Z1*Z2*Z3")
+    coordinates = ir.graph.coordinates
+
+    assert len(ir.mpp_legs[0]) == 4
+    for cat_node, data in ir.mpp_legs[0]:
+        assert np.allclose(coordinates[cat_node], (center + coordinates[data]) / 2)
+
+
+def test_cat_connectors_lie_a_third_of_the_way_to_the_next_cat_node() -> None:
+    ir = stim_text_to_ir(_SQUARE_COORDS + "MPP[ancilla=cat] Z0*Z1*Z2*Z3")
+    coordinates = {node: np.array(coordinate) for node, coordinate in ir.graph.coordinates.items()}
+    ring = ir.mpp_cat_rings[0]
+
+    for position, connector in enumerate(ring.connectors):
+        cat_node, next_cat_node = ring.cat_nodes[position], ring.cat_nodes[(position + 1) % 4]
+        expected = coordinates[cat_node] + (coordinates[next_cat_node] - coordinates[cat_node]) / 3
+        assert np.allclose(coordinates[connector], expected)
+
+
+def _is_on_segment(point: NDArray[np.float64], start: NDArray[np.float64], end: NDArray[np.float64]) -> bool:
+    offset, span = point - start, end - start
+    along = float(offset @ span) / float(span @ span)
+    return 0.0 <= along <= 1.0 and np.allclose(offset, along * span)
+
+
+# The targets go around the square, or cross it between the second and third target.
+@pytest.mark.parametrize("targets", ["Z0*Z1*Z2*Z3", "Z0*Z1*Z3*Z2"])
+def test_no_cat_ring_node_is_drawn_on_an_edge_that_does_not_end_at_it(targets: str) -> None:
+    ir = stim_text_to_ir(_SQUARE_COORDS + f"MPP[ancilla=cat] {targets}")
+    coordinates = {node: np.array(coordinate) for node, coordinate in ir.graph.coordinates.items()}
+    ring = ir.mpp_cat_rings[0]
+    ring_nodes = (*ring.cat_nodes, *ring.connectors)
+
+    assert len({tuple(coordinates[node]) for node in ring_nodes}) == len(ring_nodes)
+    for edge in (*ring.edges, *ir.mpp_legs[0]):
+        start, end = (coordinates[node] for node in edge)
+        for node in set(ring_nodes) - set(edge):
+            assert not _is_on_segment(coordinates[node], start, end), (node, edge)
+
+
+def test_mpp_cat_rings_pair_each_flag_check_with_its_product_across_blocks() -> None:
+    text = "R 0 1 2 3\nTICK\nMPP[ancilla=cat] Z0*Z1*Z2*Z3\nTICK\nMPP Z0*Z1\nTICK\nMPP[ancilla=cat] Z3*Z2*Z1"
+    ir = stim_text_to_ir(text)
+    feedforward = ir.feedforward
+
+    assert set(ir.mpp_cat_rings) == {0, 2}
+    flag_checks = [
+        group
+        for group, tag in zip(feedforward.parity_check_group, feedforward.parity_check_tags, strict=True)
+        if tag == CAT_FLAG_TAG
+    ]
+    assert flag_checks == [{ir.mpp_cat_rings[0].flag_node}, {ir.mpp_cat_rings[2].flag_node}]
+    edges = {frozenset(edge) for edge in ir.graph.edges}
+    for record, ring in ir.mpp_cat_rings.items():
+        assert ring.cat_nodes[-1] == ir.record_to_node[record]
+        assert ring.cat_nodes == tuple(node for node, _ in ir.mpp_legs[record])
+        assert all(frozenset(edge) in edges for edge in ring.edges)
+
+
+def test_pattern_result_carries_the_legs_and_rings_of_the_ir() -> None:
+    text = "RX 0 1 2 3\nTICK\nMPP Z2*Z0*Z3*Z1 X3*X1*X0*X2\nTICK\nMX 0 1 2 3"
+    ir = stim_text_to_ir(text, mpp_ancilla="cat")
+    result = stim_text_to_pattern(text, mpp_ancilla="cat")
+
+    assert set(ir.mpp_cat_rings) == {0, 1}
+    assert result.mpp_legs == ir.mpp_legs
+    assert result.mpp_cat_rings == ir.mpp_cat_rings
+
+
+def _entangle_slices(pattern: Pattern) -> dict[frozenset[int], int]:
+    slices: dict[frozenset[int], int] = {}
+    time = 0
+    for command in pattern.commands:
+        if isinstance(command, TICK):
+            time += 1
+        elif isinstance(command, E):
+            slices[frozenset(command.nodes)] = time
+    return slices
+
+
+@pytest.mark.parametrize("y_foliation", [YFoliation.TYPE_I, YFoliation.TYPE_II])
+@pytest.mark.parametrize(
+    "products",
+    [
+        pytest.param(("Z2*Z0*Z3*Z1", "X3*X2*X1*X0"), id="css-pair"),
+        pytest.param(("Y0*Z1*X2", "Y0*X1*Z2"), id="yy-overlap-with-mixed-pair"),
+        pytest.param(("Z0*X1*Z2", "X0*Z1*Z2*Z3"), id="twisted-ancilla-pair"),
+        pytest.param(("!Y0*Y1*Z2", "Y1*Y2*X0"), id="signed-yy-overlap"),
+    ],
+)
+def test_mpp_legs_ordered_as_chains_are_entangled_in_target_order(
+    products: tuple[str, ...], y_foliation: YFoliation
+) -> None:
+    text = _two_round_mpp_circuit(products)
+    ir = stim_text_to_ir(text, y_foliation=y_foliation)
+    scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(ir.mpp_legs.values())
+    assert scheduler.solve_schedule()
+    pattern = ir.to_pattern(scheduler).pattern
+
+    slices = _entangle_slices(pattern)
+    assert len(ir.mpp_legs) == 2 * len(products)
+    for legs in ir.mpp_legs.values():
+        times = [slices[frozenset(leg)] for leg in legs]
+        assert times == sorted(set(times))
+    compiled = stim.Circuit(stim_compile(pattern))
+    assert compiled.num_detectors == stim.Circuit(text).num_detectors
+    assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()
+
+
+@pytest.mark.parametrize(
+    ("product", "hook"),
+    [("Z0*Z1*Z2*Z3", {1}), ("Z0*Z2*Z1*Z3", {0, 1, 2}), ("Z0*Z3*Z1*Z2", {0, 2}), ("Z3*Z2*Z0*Z1", {1})],
+)
+def test_ordered_single_ancilla_hook_error_is_the_last_two_targets(product: str, hook: set[int]) -> None:
+    # Detectors 0, 1, 2 compare the X readouts of qubits (0, 1), (1, 2), (2, 3).
+    text = (
+        f"RX 0 1 2 3\nTICK\nMPP {product}\nTICK\nMX 0 1 2 3\n"
+        "DETECTOR rec[-4] rec[-3]\nDETECTOR rec[-3] rec[-2]\nDETECTOR rec[-2] rec[-1]"
+    )
+    ir = stim_text_to_ir(text)
+    scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(ir.mpp_legs.values())
+    assert scheduler.solve_schedule()
+    noise = [DepolarizingNoiseModel(p1=1e-3, p2=1e-3), MeasurementFlipNoiseModel(p=1e-3)]
+    compiled = stim.Circuit(stim_compile(ir.to_pattern(scheduler).pattern, noise_models=noise))
+    signatures = {
+        frozenset(target.val for target in instruction.targets_copy() if target.is_relative_detector_id())
+        for instruction in compiled.detector_error_model().flattened()
+        if instruction.type == "error"
+    }
+
+    # The Z errors on two wires, up to the measured product: Z0Z1, Z0Z3, Z0Z2.
+    two_wire_errors = {frozenset({1}), frozenset({0, 2}), frozenset({0, 1, 2})}
+    assert signatures & two_wire_errors == {frozenset(hook)}
+
+
+def test_a_leg_order_other_than_the_target_order_is_a_chain_of_the_same_legs() -> None:
+    ir = stim_text_to_ir("RX 0 1 2 3\nTICK\nMPP Z0*Z1*Z2*Z3\nTICK\nMX 0 1 2 3")
+    legs = ir.mpp_legs[0]
+    chain = [legs[index] for index in (3, 1, 0, 2)]
+    scheduler = ir.make_scheduler()
+    scheduler.order_entanglement([chain])
+    assert scheduler.solve_schedule()
+
+    slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
+    times = [slices[frozenset(leg)] for leg in chain]
+    assert times == sorted(set(times))
+
+
+def test_target_order_prepares_an_earlier_target_before_a_later_target_is_measured() -> None:
+    ir = stim_text_to_ir("MPP X0*Z1")
+    (ancilla, first), (_, second) = ir.mpp_legs[0]
+    scheduler = ir.make_scheduler()
+    order = [node for node in TopologicalSorter(inverse_dag_from_dag(scheduler.dag)).static_order() if node != second]
+    measure_time = {node: time for time, node in enumerate([second, *order], start=1) if node in scheduler.measure_time}
+    # A schedule by hand: the second target's data node is measured before the first target's data node exists.
+    prepare_time = dict.fromkeys(scheduler.prepare_time, 0) | {first: measure_time[second]}
+    assert measure_time[ancilla] > measure_time[second]
+    scheduler.manual_schedule(prepare_time, measure_time)
+    ir.to_pattern(scheduler)
+
+    # With the target order that schedule has no slice for the second leg, and its times are not moved.
+    scheduler.order_entanglement(ir.mpp_legs.values())
+    scheduler.manual_schedule(prepare_time, measure_time, {})
+    with pytest.raises(ValueError, match="is not before node"):
+        ir.to_pattern(scheduler)
+
+    # A solve chooses the preparation and measurement times together with the order.
+    for config in (
+        None,
+        ScheduleConfig(Strategy.MINIMIZE_SPACE),
+        ScheduleConfig(Strategy.MINIMIZE_TIME, use_greedy=False),
+    ):
+        assert scheduler.solve_schedule(config)
+        slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
+        assert slices[frozenset((ancilla, first))] < slices[frozenset((ancilla, second))]
+        prepared, measured = scheduler.prepare_time[first], scheduler.measure_time[second]
+        assert prepared is not None
+        assert measured is not None
+        assert prepared < measured
+
+
+def _ring_first_schedule(ir: importer.StimImportIR, record: int) -> Scheduler:
+    """Prepare every node first, entangle the ring of one product before its legs, then measure."""
+    scheduler = ir.make_scheduler()
+    ring_edges = list(ir.mpp_cat_rings[record].edges)
+    legs = list(ir.mpp_legs[record])
+    placed = {frozenset(edge) for edge in (*ring_edges, *legs)}
+    others = [edge for edge in sorted(ir.graph.edges) if frozenset(edge) not in placed]
+    entangle_time = {edge: time for time, edge in enumerate((*others, *ring_edges, *legs), start=1)}
+    order = TopologicalSorter(inverse_dag_from_dag(scheduler.dag)).static_order()
+    measure_time = {
+        node: time for time, node in enumerate(order, start=len(entangle_time) + 1) if node in scheduler.measure_time
+    }
+    scheduler.manual_schedule(dict.fromkeys(scheduler.prepare_time, 0), measure_time, entangle_time)
+    return scheduler
+
+
+def test_a_hand_set_cat_schedule_is_checked_against_the_entanglement_order() -> None:
+    ir = stim_text_to_ir("RX 0 1 2 3\nTICK\nMPP[ancilla=cat] Z0*Z1*Z2*Z3\nMPP X0*X1*X2*X3\nTICK\nMX 0 1 2 3")
+    assert set(ir.mpp_cat_rings) == {0}
+    scheduler = _ring_first_schedule(ir, 0)
+    ring_edges, cat_legs, single_legs = ir.mpp_cat_rings[0].edges, ir.mpp_legs[0], ir.mpp_legs[1]
+
+    def order_of(edges: Sequence[tuple[int, int]]) -> list[int]:
+        slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
+        return [slices[frozenset(edge)] for edge in edges]
+
+    # The hand-set schedule follows this order, so it is lowered as it is.
+    scheduler.order_entanglement([[*ring_edges, *cat_legs]])
+    hand_set = order_of((*ring_edges, *cat_legs))
+    assert hand_set == sorted(set(hand_set))
+
+    # The opposite of the order in which it entangles the legs of the single ancilla is not followed.
+    single_times = order_of(single_legs)
+    opposite = [leg for _, leg in sorted(zip(single_times, single_legs, strict=True), reverse=True)]
+    scheduler.order_entanglement([opposite])
+    with pytest.raises(ValueError, match="Entanglement order violation"):
+        ir.to_pattern(scheduler)
+
+    # A solve follows both orders.
+    assert scheduler.solve_schedule()
+    for chain in ((*ring_edges, *cat_legs), opposite):
+        solved = order_of(chain)
+        assert solved == sorted(set(solved))
+
+
+@pytest.mark.parametrize("legs_first", [False, True])
+def test_cat_ring_edges_and_legs_are_ordered_per_cat_node(legs_first: bool) -> None:
+    text = "RX 0 1 2 3\nTICK\nMPP Z0*Z1*Z2*Z3\nTICK\nMX 0 1 2 3\nDETECTOR rec[-4] rec[-3] rec[-2] rec[-1]"
+    ir = stim_text_to_ir(text, mpp_ancilla="cat")
+    ring = ir.mpp_cat_rings[0]
+    chains = []
+    for position, leg in enumerate(ir.mpp_legs[0]):
+        cat_node = ring.cat_nodes[position]
+        ring_edges = [(ring.connectors[position - 1], cat_node), (cat_node, ring.connectors[position])]
+        chains.append([leg, *ring_edges] if legs_first else [*ring_edges, leg])
+    scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(chains)
+    assert scheduler.solve_schedule()
+    pattern = ir.to_pattern(scheduler).pattern
+
+    slices = _entangle_slices(pattern)
+    for chain in chains:
+        times = [slices[frozenset(edge)] for edge in chain]
+        assert times == sorted(set(times))
+    compiled = stim.Circuit(stim_compile(pattern))
+    assert compiled.num_detectors == 2
+    assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()
+
+
+@pytest.mark.parametrize("kind", ["single", "cat"])
+def test_solving_again_after_a_hand_set_schedule_rebuilds_all_times(kind: Literal["single", "cat"]) -> None:
+    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla=kind)
+    scheduler = ir.make_scheduler()
+    assert scheduler.solve_schedule()
+    original = scheduler.timeline
+    # One CZ per time slice, set by hand.
+    entangle_time = {edge: time for time, edge in enumerate(sorted(ir.graph.edges), start=1)}
+    order = TopologicalSorter(inverse_dag_from_dag(scheduler.dag)).static_order()
+    measure_time = {
+        node: time for time, node in enumerate(order, start=len(entangle_time) + 1) if node in scheduler.measure_time
+    }
+    scheduler.manual_schedule(dict.fromkeys(scheduler.prepare_time, 0), measure_time, entangle_time)
+    assert scheduler.timeline != original
+
+    assert scheduler.solve_schedule()
+    assert scheduler.timeline == original
+    scheduler.validate_schedule()
+    ir.to_pattern(scheduler)
+
+
+@pytest.mark.parametrize("kind", ["single", "cat"])
+def test_every_solve_of_an_ordered_import_follows_the_leg_order(kind: Literal["single", "cat"]) -> None:
+    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla=kind)
+    scheduler = ir.make_scheduler()
+    assert scheduler.solve_schedule()
+    unordered = scheduler.num_slices()
+    scheduler.order_entanglement(ir.mpp_legs.values())
+
+    for _ in range(2):
+        assert scheduler.solve_schedule()
+        slices = _entangle_slices(ir.to_pattern(scheduler).pattern)
+        times = [slices[frozenset(leg)] for leg in ir.mpp_legs[0]]
+        assert times == sorted(set(times))
+    # The legs of a single ancilla shared one time slice; those of a ring are on separate cat nodes.
+    assert scheduler.num_slices() - unordered == (3 if kind == "single" else 0)
+
+
+def test_cat_ring_feedforward_orders_only_the_measurements_it_corrects() -> None:
+    ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
+    ring = ir.mpp_cat_rings[0]
+    legs = [data for _, data in ir.mpp_legs[0]]
+    record_node = ir.record_to_node[0]
+    dag = ir.make_scheduler().dag
+
+    # The wire flow a_i -> c_i -> a_{i+1} without its X corrections on X-measured nodes: a cat outcome
+    # flips the next cat node, a connector outcome the next connector and the data node of the next leg.
+    # No cat node is ordered against a connector or a data node.
+    for position, cat_node in enumerate(ring.cat_nodes[:-1]):
+        assert dag[cat_node] == {ring.cat_nodes[position + 1]}
+        assert dag[ring.connectors[position]] == {ring.connectors[position + 1], legs[position + 1]}
+    assert ring.cat_nodes[-1] == record_node
+    assert not dag[record_node]
+    assert not dag[ring.flag_node]
+
+
+def test_cat_ring_measurements_are_ordered_until_the_feedforward_is_backpropagated() -> None:
+    text = "RX 0 1 2 3\nTICK\nMPP Z0*Z1*Z2*Z3\nTICK\nMX 0 1 2 3\nDETECTOR rec[-4] rec[-3] rec[-2] rec[-1]"
+    ir = stim_text_to_ir(text, mpp_ancilla="cat")
+    ring = ir.mpp_cat_rings[0]
+    scheduler = ir.make_scheduler()
+    assert scheduler.solve_schedule()
+
+    def measured(node: int) -> int:
+        time = scheduler.measure_time[node]
+        assert time is not None
+        return time
+
+    # The cat nodes are measured in ring order and so are the connectors: w time slices each, where the
+    # wire flow with its X corrections on X-measured nodes interleaved both chains into 2w - 1 slices.
+    for ring_nodes in (ring.cat_nodes, ring.connectors):
+        times = [measured(node) for node in ring_nodes]
+        assert times == sorted(set(times))
+    assert measured(ring.cat_nodes[-1]) - measured(ring.cat_nodes[0]) == 3
+
+    backpropagated = replace(ir, feedforward=ir.feedforward.backpropagate(ir.graph))
+    scheduler = backpropagated.make_scheduler()
+    assert scheduler.solve_schedule()
+    assert not any(scheduler.dag.values())
+    assert set(scheduler.entangle_time.values()) == {0}
+    # Chains order the edges that the schedule left in one time slice.
+    scheduler.order_entanglement([ring.edges, backpropagated.mpp_legs[0]])
+    assert scheduler.solve_schedule()
+    result = backpropagated.to_pattern(scheduler)
+    slices = _entangle_slices(result.pattern)
+    for chain in (ring.edges, backpropagated.mpp_legs[0]):
+        chain_times = [slices[frozenset(edge)] for edge in chain]
+        assert chain_times == sorted(set(chain_times))
+    compiled = stim.Circuit(stim_compile(result.pattern, backpropagate=False))
+    assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()

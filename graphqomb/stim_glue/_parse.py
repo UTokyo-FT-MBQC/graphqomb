@@ -27,6 +27,7 @@ MEASURE_RESET_AXES: dict[str, Axis] = {"MR": Axis.Z, "MRX": Axis.X, "MRY": Axis.
 DIRECT_MEASUREMENT_AXES: dict[str, Axis] = {**SINGLE_MEASUREMENT_AXES, **MEASURE_RESET_AXES}
 PAIR_MEASUREMENT_AXES: dict[str, Axis] = {"MXX": Axis.X, "MYY": Axis.Y, "MZZ": Axis.Z}
 RESET_GATES: dict[Axis, str] = {axis: name for name, axis in RESET_AXES.items()}
+SINGLE_MEASUREMENT_GATES: dict[Axis, str] = {axis: name for name, axis in SINGLE_MEASUREMENT_AXES.items()}
 # Annotation instructions that perform no quantum operation. QUBIT_COORDS and
 # DETECTOR spell qubit- or record-valued targets, but never touch a state.
 ANNOTATION_GATES: frozenset[str] = frozenset({"DETECTOR", "OBSERVABLE_INCLUDE", "QUBIT_COORDS", "SHIFT_COORDS", "TICK"})
@@ -369,6 +370,29 @@ def mpp_targets_to_products(targets: Sequence[stim.GateTarget]) -> list[PauliSup
         msg = "Signed MPP products are not supported; inverted Pauli targets cannot be imported."
         raise ValueError(msg)
     return [support for support, _sign in signed_products]
+
+
+def remap_qubit_target(target: stim.GateTarget, wire_of: Mapping[int, int]) -> stim.GateTarget | int:
+    """Map one Stim gate target onto its current wire id.
+
+    Returns
+    -------
+    ``stim.GateTarget`` | `int`
+        Remapped target, or the unchanged non-qubit target.
+    """
+    qubit_value = target.qubit_value
+    if qubit_value is None:
+        return target
+    wire = wire_of.get(int(qubit_value), int(qubit_value))
+    if target.pauli_type == "X":
+        return stim.target_x(wire, invert=target.is_inverted_result_target)
+    if target.pauli_type == "Y":
+        return stim.target_y(wire, invert=target.is_inverted_result_target)
+    if target.pauli_type == "Z":
+        return stim.target_z(wire, invert=target.is_inverted_result_target)
+    if target.is_inverted_result_target:
+        return stim.target_inv(wire)
+    return wire
 
 
 def mpp_targets_to_signed_products(

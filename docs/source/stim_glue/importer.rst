@@ -263,6 +263,196 @@ whole-circuit index space, and each ``StimMppExtraction`` retains the
 corresponding absolute record sets even when an annotation also references
 records outside that MPP unit.
 
+Cat-state ancillas
+------------------
+
+By default an ``MPP`` product is measured through one ancilla node joined to
+every data leg of the product. An X fault on that node between two of its CZ
+gates acts as Z on each data wire coupled later, so one fault can reach
+several data wires.
+
+Pass ``mpp_ancilla="cat"`` to any import entry point, including the
+Clifford+T ones, to measure each product with at least three data legs
+through a ring. Leg :math:`d_i` is joined to its own cat node :math:`a_i`.
+Connector :math:`c_i` joins :math:`a_i` to :math:`a_{i+1}`, and the last
+connector closes the ring. Legs are graph edges, so a Y factor has two legs
+under Type I foliation. A product with fewer legs keeps its single ancilla.
+The legs follow the order of the product's targets, so the cat nodes of
+neighboring targets are neighbors on the ring.
+
+An instruction tag selects the ancilla for the products of one instruction
+and overrides ``mpp_ancilla``:
+
+.. code-block:: text
+
+   MPP[ancilla=cat] X0*X1*X2*X3*X4*X5
+   MPP[ancilla=single] Z0*Z1*Z2*Z3
+   MPP X0*X1*X2*X3
+
+The first instruction uses a ring, the second a single ancilla, and the third
+follows ``mpp_ancilla``. Only these two whole tags select an ancilla. Any
+other tag is ignored, and one that starts with ``ancilla=`` also raises a
+warning. A product is measured
+through a full ring or through one ancilla; a ring with fewer cat nodes than
+legs is not supported.
+
+The original ancilla becomes the last cat node. Its measurement basis, its
+edges to other ancillas, and its entry in ``record_to_node`` are unchanged,
+and its corrected record is still the outcome of the product. The added cat
+nodes and the connectors are measured in X.
+
+When the circuit has qubit coordinates, every cat node, the original ancilla
+included, lies halfway between the coordinate of the single ancilla and its
+data node. Connector :math:`c_i` lies a third of the way from :math:`a_i` to
+the next cat node. The example
+``examples/ftqc/color_code_cat_ancilla.py`` draws one layer of an imported
+graph with these coordinates.
+
+``ir.mpp_cat_rings`` maps the measurement record of each product measured
+through a ring to a :class:`~graphqomb.stim_glue.importer.MppCatRing`. Its
+``cat_nodes`` are :math:`a_1, \dots, a_w` and its ``connectors`` are
+:math:`c_1, \dots, c_w`. ``flag_node`` is the closing connector :math:`c_w`,
+and ``edges`` lists the ring edges. A product measured through a single
+ancilla has no entry.
+
+The parity of the connector outcomes is fixed. The importer appends it to the
+parity checks with the tag
+:data:`~graphqomb.stim_glue.importer.CAT_FLAG_TAG`, after the source
+detectors, which keep their indices. One fault on the ring then flips this
+flag check or reaches at most one data wire, in any CZ order. Select the flag
+checks of a compiled circuit by their tag to decode or post-select them
+separately from the checks of the code:
+
+.. code-block:: python
+
+   import stim
+
+   from graphqomb.stim_glue import (
+       CAT_FLAG_TAG,
+       flag_postselection_mask,
+       stim_compile,
+       stim_text_to_pattern,
+   )
+
+   result = stim_text_to_pattern("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
+   circuit = stim.Circuit(stim_compile(result.pattern))
+   mask = flag_postselection_mask(circuit, CAT_FLAG_TAG)
+
+A flag check detects one fault per ring; two faults on the same ring can
+cancel in it. The fault distance of a compiled circuit also depends on the
+order of its CZ gates, which the schedule decides.
+:doc:`/gallery/ftqc/color_code_cat_ancilla` computes the fault distance of a
+color-code memory experiment for both ancilla kinds and several CZ orders.
+
+Entanglement order
+------------------
+
+A fault spreads only through the CZ gates applied after it, so the order in
+which the edges of an ancilla node are entangled decides which data wires one
+fault reaches. The import builds the graph and leaves this order to the
+schedule. The IR lists the edges that measure each product:
+
+- ``ir.mpp_legs`` maps the measurement record of each product to its legs, as
+  ``(ancilla node, data node)`` edges in the order of the product's targets.
+  A Y factor under Type I foliation contributes its Z leg and then its X leg.
+- ``ir.mpp_cat_rings`` gives the cat nodes, the connectors, and the ring edges
+  of each product measured through a ring.
+
+The edges of one time slice are in no particular order, so two edges are
+ordered only when they are in different time slices. The default schedule
+entangles an edge as soon as both of its nodes are prepared, which usually
+puts all legs of a single ancilla in one time slice.
+
+:meth:`~graphqomb.scheduler.core.Scheduler.order_entanglement` gives the
+scheduler an order to follow. It takes chains of edges, and the edges of each
+chain are entangled in strictly increasing time slices.
+``Scheduler.solve_schedule`` then chooses the preparation, entanglement, and
+measurement times together, from this order and the measurement dependencies
+of the feedforward:
+
+.. code-block:: python
+
+   from graphqomb.stim_glue import stim_text_to_ir
+
+   ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3")
+   scheduler = ir.make_scheduler()
+   # One chain per product: its legs in the order of the MPP targets.
+   scheduler.order_entanglement(ir.mpp_legs.values())
+   scheduler.solve_schedule()
+   result = ir.to_pattern(scheduler)
+
+With this chain, a fault on the single ancilla between its second and third
+CZ gate leaves an error on the data wires of the last two targets. Any other
+order is a chain of the same legs:
+
+.. code-block:: python
+
+   scheduler = ir.make_scheduler()
+   legs = ir.mpp_legs[0]
+   scheduler.order_entanglement([[legs[3], legs[1], legs[0], legs[2]]])
+   scheduler.solve_schedule()
+   result = ir.to_pattern(scheduler)
+
+The order that keeps the distance of a code depends on the code and on the
+ancilla kind, so the import does not choose one.
+
+A chain may hold any edges of the graph. This one entangles each cat node
+with its two connectors before its data wire:
+
+.. code-block:: python
+
+   ir = stim_text_to_ir("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
+   scheduler = ir.make_scheduler()
+   ring = ir.mpp_cat_rings[0]
+   chains = []
+   for position, leg in enumerate(ir.mpp_legs[0]):
+       cat_node = ring.cat_nodes[position]
+       ring_edges = [
+           (ring.connectors[position - 1], cat_node),
+           (cat_node, ring.connectors[position]),
+       ]
+       chains.append([*ring_edges, leg])
+   scheduler.order_entanglement(chains)
+   scheduler.solve_schedule()
+   result = ir.to_pattern(scheduler)
+
+Chains may share edges, and together they are a partial order of the edges.
+The scheduler keeps it in ``Scheduler.entangle_dag``, which maps each edge to
+the edges entangled in a later time slice, next to the measurement
+dependencies in ``Scheduler.dag``. Every solve follows both, with any
+``ScheduleConfig``. Without a limit on the live qubits, a schedule exists for
+every order of the edges and every order of the measurements, because a node
+can be prepared as early as an edge needs it.
+
+Ordering edges costs time slices where the default schedule entangles the
+ordered edges together: the four legs of the single ancilla above take four
+time slices instead of one. The other live nodes wait during the added
+slices, which a noise model with idle noise counts.
+
+Chains do not change the order of measurements. The feedforward of a ring
+is the wire flow :math:`a_i \to c_i \to a_{i+1}`. The import removes its X
+corrections on X-measured ring nodes with ``pauli_simplification``: they
+change no outcome, and counted as dependencies they would order the
+measurements of some products in a cycle, for example those of ``X0*Z1*Z2``
+and ``X1*Z0*Z3``. What remains orders the cat nodes as :math:`a_1, \dots,
+a_w`, and each connector :math:`c_i` before :math:`c_{i+1}` and before the
+data node of leg :math:`i+1`. The measurements of a ring therefore take at
+least :math:`w` time slices, and the cat nodes need not be live at the same
+time. For a circuit of Pauli measurements,
+``ir.feedforward.backpropagate(ir.graph)`` removes these dependencies; see
+`Import before scheduling`_. The solved schedule then entangles every edge in
+one time slice, in no particular order, unless chains are given.
+
+``Scheduler.manual_schedule`` sets a whole schedule by hand instead. Its
+``entangle_time`` argument replaces all entanglement times: an edge that it
+does not list is entangled as soon as both of its nodes are prepared and the
+edges ordered before it are entangled. ``StimImportIR.to_pattern`` rejects a
+schedule whose entanglement times do not follow the order.
+
+The ``*_to_pattern`` entry points use the default schedule and do not order
+edges. ``result.mpp_legs`` and ``result.mpp_cat_rings`` hold the same values
+as the IR.
+
 Noise policy
 ------------
 

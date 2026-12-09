@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING
 
 from graphqomb.feedforward import TOPO_ORDER_CYCLE_ERROR_MSG, inverse_dag_from_dag, topo_order_from_inv_dag
@@ -26,11 +27,99 @@ if TYPE_CHECKING:
 
     from graphqomb.graphstate import BaseGraphState
 
+    Edge = tuple[int, int]
+
+
+class _EntangleOrder:
+    """Earliest entanglement times of the edges of an entangle DAG, for a greedy schedule.
+
+    An edge is entangled in the first time slice in which both of its nodes
+    are prepared and every edge ordered before it is entangled in an earlier
+    slice. `graphqomb.scheduler.core.Scheduler` derives the same times from
+    the preparation times that the greedy scheduler returns.
+    """
+
+    def __init__(self, entangle_dag: Mapping[Edge, AbstractSet[Edge]]) -> None:
+        self._before: dict[Edge, set[Edge]] = {}
+        for earlier, later_edges in entangle_dag.items():
+            self._before.setdefault(earlier, set())
+            for later in later_edges:
+                self._before.setdefault(later, set()).add(earlier)
+        try:
+            self._rank = {edge: rank for rank, edge in enumerate(TopologicalSorter(self._before).static_order())}
+        except CycleError as exc:
+            msg = "The entangle DAG orders edges in a cycle."
+            raise RuntimeError(msg) from exc
+        self._at_node: dict[int, list[Edge]] = {}
+        for edge in self._before:
+            for node in edge:
+                self._at_node.setdefault(node, []).append(edge)
+        self._time: dict[Edge, int] = {}
+        self.nodes = self._at_node.keys()  #: Nodes of the ordered edges.
+        self.latest = -1  #: Latest time slice in which an edge is entangled so far.
+
+    def pending(self, node: int) -> list[Edge]:
+        r"""List the edges still to entangle before node can be measured, earlier edges first.
+
+        Returns
+        -------
+        `list`\[`tuple`\[`int`, `int`\]\]
+            The unentangled edges at node and the unentangled edges ordered before them.
+        """
+        found: set[Edge] = set()
+        stack = [edge for edge in self._at_node.get(node, ()) if edge not in self._time]
+        while stack:
+            edge = stack.pop()
+            if edge not in found:
+                found.add(edge)
+                stack.extend(earlier for earlier in self._before[edge] if earlier not in self._time)
+        return sorted(found, key=self._rank.__getitem__)
+
+    def entangle(self, node: int, prepare_time: Mapping[int, int]) -> int:
+        """Entangle the pending edges of node as early as their nodes, which are all prepared, allow.
+
+        Returns
+        -------
+        `int`
+            First time slice in which node can be measured after its ordered edges.
+        """
+        for edge in self.pending(node):
+            # Input nodes have no preparation time and can be entangled from slice 0.
+            times = [prepare_time.get(end, 0) for end in edge]
+            times.extend(self._time[earlier] + 1 for earlier in self._before[edge])
+            self._time[edge] = max(times)
+            self.latest = max(self.latest, self._time[edge])
+        return max((self._time[edge] + 1 for edge in self._at_node.get(node, ())), default=0)
+
+    def measurable(self, node: int, time: int, prepared: AbstractSet[int], prepare_time: Mapping[int, int]) -> bool:
+        """Entangle the pending edges of node once their nodes are prepared.
+
+        Returns
+        -------
+        `bool`
+            Whether the ordered edges at node are entangled before time.
+        """
+        if self.unprepared(node, prepared):
+            return False
+        return self.entangle(node, prepare_time) <= time
+
+    def unprepared(self, node: int, prepared: AbstractSet[int]) -> set[int]:
+        r"""Find the nodes to prepare for the pending edges of node.
+
+        Returns
+        -------
+        `set`\[`int`\]
+            Unprepared nodes of those edges, other than node itself.
+        """
+        return {end for edge in self.pending(node) for end in edge if end != node and end not in prepared}
+
 
 def greedy_minimize_time(  # ruff:ignore[too-many-locals]
     graph: BaseGraphState,
     dag: Mapping[int, AbstractSet[int]],
     max_qubit_count: int | None = None,
+    *,
+    entangle_dag: Mapping[Edge, AbstractSet[Edge]] | None = None,
 ) -> tuple[dict[int, int], dict[int, int]]:
     r"""Fast greedy scheduler optimizing for minimal execution time (makespan).
 
@@ -42,6 +131,8 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
     1. Phase 1 (measurement phase): Measure every currently ready node.
        A node is ready when all DAG parents are already measured, all graph
        neighbors are prepared, and (for non-input nodes) the node itself is prepared.
+       With an entangle DAG, the edges at the node also have to be entangled
+       in earlier slices, each after the edges ordered before it.
     2. Phase 2 (preparation phase): Use remaining qubit capacity to prepare
        high-priority unprepared nodes that are likely to unblock future
        measurements (slack-filling).
@@ -54,6 +145,11 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
         The directed acyclic graph representing measurement dependencies
     max_qubit_count : `int` | `None`, optional
         Maximum allowed number of active qubits. If None, no limit is enforced.
+    entangle_dag : `collections.abc.Mapping`\[`tuple`\[`int`, `int`\], `collections.abc.Set`\[`tuple`\[`int`, `int`\]\]\] | `None`, optional
+        Entanglement order: each edge to the edges entangled in a later time
+        slice. The returned times leave a slice for every ordered edge;
+        `graphqomb.scheduler.core.Scheduler` derives the entanglement times
+        from them.
 
     Returns
     -------
@@ -65,7 +161,7 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
     RuntimeError
         If the scheduling cannot proceed due to cyclic dependencies
         or if the max_qubit_count constraint is too tight to allow any progress.
-    """
+    """  # ruff:ignore[line-too-long]
     # graph.nodes copies the node set on every access; take it once.
     nodes = graph.nodes
     unmeasured_outputs = unmeasured_output_nodes(graph)
@@ -96,6 +192,7 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
 
     # Compute criticality for prioritizing preparations
     criticality = _compute_criticality(dag, unmeasured_outputs, inv_dag=inv_dag)
+    order = _EntangleOrder(entangle_dag) if entangle_dag else None
 
     current_time = 0
 
@@ -108,7 +205,9 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
             input_nodes=input_nodes,
             prepared=prepared,
             unmeasured=unmeasured_mut,
+            prepare_time=prepare_time,
             measure_time=measure_time,
+            order=order,
         )
         prepared_in_phase2 = _phase2_prepare_nodes_with_slack(
             current_time,
@@ -121,7 +220,16 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
             unmeasured=unmeasured_mut,
             criticality=criticality,
             prepare_time=prepare_time,
+            order=order,
         )
+        if order is not None and max_qubit_count is None and current_time == 0:
+            # Without a qubit limit every chain of ordered edges starts in the first slice, so no
+            # measurement waits for a chain longer than necessary. ALAP delays these preparations below.
+            early = order.nodes - prepared
+            prepare_time.update(dict.fromkeys(early, current_time))
+            prepared.update(early)
+            alive.update(early)
+            prepared_in_phase2 = prepared_in_phase2 or bool(early)
 
         # Preparations execute before measurements within a time slice (N -> E -> M),
         # so nodes measured in this slice continue to consume capacity until all
@@ -130,13 +238,17 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
 
         # Check if we made progress
         if not ready_to_measure and not prepared_in_phase2 and unmeasured_mut:
-            if current_time == 0 and _has_initial_input_input_entanglement_wait(
-                unmeasured_mut,
-                inv_dag_mut,
-                neighbors_map,
-                input_nodes,
-                prepared,
-            ):
+            if (
+                current_time == 0
+                and _has_initial_input_input_entanglement_wait(
+                    unmeasured_mut,
+                    inv_dag_mut,
+                    neighbors_map,
+                    input_nodes,
+                    prepared,
+                )
+            ) or (order is not None and order.latest >= current_time):
+                # A slice passes while input edges or ordered edges are entangled.
                 pass
             elif max_qubit_count is None:
                 raise RuntimeError(TOPO_ORDER_CYCLE_ERROR_MSG)
@@ -150,8 +262,8 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
 
         current_time += 1
 
-        # Safety check for infinite loops
-        if current_time > len(nodes) * 2:
+        # Safety check for infinite loops. Ordered edges add the slices up to the latest of them.
+        if current_time > len(nodes) * 2 + (order.latest + 1 if order is not None else 0):
             msg = "Scheduling did not converge; possible cyclic dependency."
             raise RuntimeError(msg)
 
@@ -169,7 +281,7 @@ def greedy_minimize_time(  # ruff:ignore[too-many-locals]
     # unbounded. With an explicit limit, moving preparations into later
     # measurement slices can violate the N -> E -> M peak-capacity accounting.
     if max_qubit_count is None:
-        prepare_time = alap_prepare_times(graph, prepare_time, measure_time)
+        prepare_time = alap_prepare_times(graph, prepare_time, measure_time, entangle_dag=entangle_dag)
 
     return prepare_time, measure_time
 
@@ -211,7 +323,9 @@ def _phase1_measure_ready_nodes(  # ruff:ignore[too-many-arguments]
     input_nodes: AbstractSet[int],
     prepared: set[int],
     unmeasured: set[int],
+    prepare_time: Mapping[int, int],
     measure_time: dict[int, int],
+    order: _EntangleOrder | None = None,
 ) -> set[int]:
     # Phase 1: measure all currently ready nodes.
     ready_to_measure: set[int] = set()
@@ -223,6 +337,8 @@ def _phase1_measure_ready_nodes(  # ruff:ignore[too-many-arguments]
         if node not in input_nodes and node not in prepared:
             continue
         if current_time == 0 and _needs_initial_input_input_entanglement_wait(node, neighbors_map, input_nodes):
+            continue
+        if order is not None and not order.measurable(node, current_time, prepared, prepare_time):
             continue
         ready_to_measure.add(node)
 
@@ -272,6 +388,7 @@ def _phase2_prepare_nodes_with_slack(  # ruff:ignore[too-many-arguments]
     unmeasured: AbstractSet[int],
     criticality: Mapping[int, int],
     prepare_time: dict[int, int],
+    order: _EntangleOrder | None = None,
 ) -> bool:
     # Phase 2: prepare only nodes that can unblock the current DAG frontier.
     free_capacity = max_qubit_count - len(alive)
@@ -288,6 +405,7 @@ def _phase2_prepare_nodes_with_slack(  # ruff:ignore[too-many-arguments]
         prepared,
         unmeasured,
         criticality,
+        order=order,
     )
 
     prepared_in_phase2 = False
@@ -331,17 +449,20 @@ def _compute_criticality(
     return criticality
 
 
-def _get_prep_candidates_with_priority(
+def _get_prep_candidates_with_priority(  # ruff:ignore[too-many-arguments]
     inv_dag: Mapping[int, AbstractSet[int]],
     neighbors_map: Mapping[int, AbstractSet[int]],
     prepared: AbstractSet[int],
     unmeasured: AbstractSet[int],
     criticality: Mapping[int, int],
+    *,
+    order: _EntangleOrder | None = None,
 ) -> list[tuple[int, float]]:
     # Get preparation candidates sorted by priority score.
     # Priority is based on how much preparing a node helps unblock measurements:
     # each DAG-ready node blocked by missing neighbors (or by itself being
     # unprepared) spreads its criticality evenly over those missing nodes.
+    # With an entangle order, the nodes of the edges to entangle first are missing too.
     # Accumulating along these incidences is the same sum as scoring every
     # (candidate, blocked node) pair, but linear in the frontier; math.fsum
     # makes each total independent of the accumulation order.
@@ -352,6 +473,8 @@ def _get_prep_candidates_with_priority(
             continue  # Not DAG-ready
         # Small neighbor set minus the (large) prepared set: proportional to the degree.
         missing = neighbors_map[node] - prepared
+        if order is not None:
+            missing |= order.unprepared(node, prepared)
         # Also check if the node itself needs preparation
         needs_self = node not in prepared
         count = len(missing) + needs_self
@@ -372,9 +495,11 @@ def _get_prep_candidates_with_priority(
     return scores
 
 
-def greedy_minimize_space(  # ruff:ignore[too-many-locals]
+def greedy_minimize_space(  # ruff:ignore[too-many-locals, too-many-statements, complex-structure]
     graph: BaseGraphState,
     dag: Mapping[int, AbstractSet[int]],
+    *,
+    entangle_dag: Mapping[Edge, AbstractSet[Edge]] | None = None,
 ) -> tuple[dict[int, int], dict[int, int]]:
     r"""Fast greedy scheduler optimizing for minimal qubit usage (space).
 
@@ -384,6 +509,9 @@ def greedy_minimize_space(  # ruff:ignore[too-many-locals]
     1. At each time step, select the next node to measure that minimizes the
        projected number of alive qubits after any required preparations.
     2. Prepare neighbors of the measured node just before measurement.
+       With an entangle DAG, also prepare the nodes of the edges ordered
+       before an edge of the measured node, and measure the node after its
+       edges are entangled in order.
 
     Parameters
     ----------
@@ -391,6 +519,9 @@ def greedy_minimize_space(  # ruff:ignore[too-many-locals]
         The graph state to schedule
     dag : `collections.abc.Mapping`\[`int`, `collections.abc.Set`\[`int`\]\]
         The directed acyclic graph representing measurement dependencies
+    entangle_dag : `collections.abc.Mapping`\[`tuple`\[`int`, `int`\], `collections.abc.Set`\[`tuple`\[`int`, `int`\]\]\] | `None`, optional
+        Entanglement order: each edge to the edges entangled in a later time
+        slice; see `greedy_minimize_time`.
 
     Returns
     -------
@@ -402,9 +533,10 @@ def greedy_minimize_space(  # ruff:ignore[too-many-locals]
     RuntimeError
         If no nodes can be measured at a given time step, indicating a possible
         cyclic dependency or incomplete preparation.
-    """
+    """  # ruff:ignore[line-too-long]
     prepare_time: dict[int, int] = {}
     measure_time: dict[int, int] = {}
+    order = _EntangleOrder(entangle_dag) if entangle_dag else None
 
     unmeasured = graph.nodes - unmeasured_output_nodes(graph)
 
@@ -430,10 +562,10 @@ def greedy_minimize_space(  # ruff:ignore[too-many-locals]
         default_rank = len(topo_rank)
         candidates = iter(measure_candidates)
         best_node = next(candidates)
-        best_cost = _calc_activate_cost(best_node, neighbors_map, prepared, alive, input_nodes)
+        best_cost = _calc_activate_cost(best_node, neighbors_map, prepared, alive, input_nodes, order=order)
         best_rank = topo_rank.get(best_node, default_rank)
         for node in candidates:
-            cost = _calc_activate_cost(node, neighbors_map, prepared, alive, input_nodes)
+            cost = _calc_activate_cost(node, neighbors_map, prepared, alive, input_nodes, order=order)
             rank = topo_rank.get(node, default_rank)
             if cost < best_cost or (cost == best_cost and rank < best_rank):
                 best_cost = cost
@@ -442,6 +574,8 @@ def greedy_minimize_space(  # ruff:ignore[too-many-locals]
 
         # Prepare neighbors and the node itself (if non-input) at current_time
         new_neighbors = neighbors_map[best_node] - prepared
+        if order is not None:
+            new_neighbors |= order.unprepared(best_node, prepared)
         needs_self_prep = best_node not in input_nodes and best_node not in prepared
         to_prepare = new_neighbors | ({best_node} if needs_self_prep else set())
         needs_prep = bool(to_prepare)
@@ -456,6 +590,9 @@ def greedy_minimize_space(  # ruff:ignore[too-many-locals]
             best_node, neighbors_map, input_nodes
         )
         meas_time = current_time + 1 if needs_prep or needs_initial_entangle_wait else current_time
+        if order is not None:
+            # Every node of the pending edges is prepared now; measure after the last edge at best_node.
+            meas_time = max(meas_time, order.entangle(best_node, prepare_time))
         measure_time[best_node] = meas_time
         unmeasured.remove(best_node)
         alive.remove(best_node)
@@ -478,18 +615,21 @@ def greedy_minimize_space(  # ruff:ignore[too-many-locals]
     return prepare_time, measure_time
 
 
-def _calc_activate_cost(
+def _calc_activate_cost(  # ruff:ignore[too-many-arguments]
     node: int,
     neighbors_map: Mapping[int, AbstractSet[int]],
     prepared: AbstractSet[int],
     alive: AbstractSet[int],
     input_nodes: AbstractSet[int],
+    *,
+    order: _EntangleOrder | None = None,
 ) -> int:
     r"""Calculate the projected number of alive qubits if measuring this node next.
 
     If neighbors or the node itself must be prepared, they become alive at the
     current time slice while the node itself remains alive until the next slice.
     If no preparation is needed, the node is measured in the current slice and removed.
+    With an entangle order, the nodes of the edges to entangle first count as neighbors.
 
     Parameters
     ----------
@@ -503,6 +643,8 @@ def _calc_activate_cost(
         The set of currently active (prepared but not yet measured) nodes.
     input_nodes : `collections.abc.Set`\[`int`\]
         The set of input nodes (already prepared at the start).
+    order : `_EntangleOrder` | `None`, optional
+        Entanglement order of the schedule, if any.
 
     Returns
     -------
@@ -510,6 +652,8 @@ def _calc_activate_cost(
         The activation cost for the node.
     """
     new_neighbors = neighbors_map[node] - prepared
+    if order is not None:
+        new_neighbors |= order.unprepared(node, prepared)
     needs_self_prep = node not in input_nodes and node not in prepared
     num_to_prepare = len(new_neighbors) + (1 if needs_self_prep else 0)
     if num_to_prepare > 0:
@@ -539,12 +683,16 @@ def alap_prepare_times(
     graph: BaseGraphState,
     prepare_time: Mapping[int, int],
     measure_time: Mapping[int, int],
+    *,
+    entangle_dag: Mapping[Edge, AbstractSet[Edge]] | None = None,
 ) -> dict[int, int]:
     r"""Recompute preparation times using ALAP (As Late As Possible) strategy.
 
     Given fixed measurement times and an existing valid preparation schedule,
     this delays each prepared node as late as possible while respecting the
     constraint that all neighbors must be prepared before a node is measured.
+    With an entangle DAG, a node is also prepared in time for each of its
+    edges to be entangled before the edges ordered after it.
 
     This post-processing reduces active volume (sum of qubit lifetimes) without
     changing the measurement schedule or depth.
@@ -557,12 +705,14 @@ def alap_prepare_times(
         Existing preparation times for non-input nodes
     measure_time : `collections.abc.Mapping`\[`int`, `int`\]
         Fixed measurement times for non-output nodes
+    entangle_dag : `collections.abc.Mapping`\[`tuple`\[`int`, `int`\], `collections.abc.Set`\[`tuple`\[`int`, `int`\]\]\] | `None`, optional
+        Entanglement order: each edge to the edges entangled in a later time slice.
 
     Returns
     -------
     `dict`\[`int`, `int`\]
         ALAP preparation times for non-input nodes
-    """
+    """  # ruff:ignore[line-too-long]
     input_nodes = set(graph.input_node_indices.keys())
 
     # deadline[v] = latest time v can be prepared
@@ -576,5 +726,19 @@ def alap_prepare_times(
             current_deadline = deadline.get(dependency)
             if current_deadline is None or (meas_t - 1) < current_deadline:
                 deadline[dependency] = meas_t - 1
+
+    if entangle_dag:
+        # Latest slice of each ordered edge: before its nodes are measured and before the edges after it.
+        # TopologicalSorter reads the mapped edges as predecessors, so it lists the later edges first.
+        latest: dict[Edge, int] = {}
+        for edge in TopologicalSorter(entangle_dag).static_order():
+            limits = [measure_time[node] - 1 for node in edge if node in measure_time]
+            limits.extend(latest[later] - 1 for later in entangle_dag.get(edge, ()) if later in latest)
+            if not limits:
+                continue
+            latest[edge] = min(limits)
+            for node in edge:
+                if node not in input_nodes and latest[edge] < deadline.get(node, latest[edge] + 1):
+                    deadline[node] = latest[edge]
 
     return _delay_prepare_times(prepare_time, deadline)
