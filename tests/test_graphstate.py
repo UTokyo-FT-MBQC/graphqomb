@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from graphqomb.common import Axis, Initialization, Plane, PlannerMeasBasis
+from graphqomb.common import Axis, AxisMeasBasis, Initialization, Plane, PlannerMeasBasis, Sign
 from graphqomb.euler import LocalClifford
 from graphqomb.graphstate import GraphState, bipartite_edges, compose, odd_neighbors
 
@@ -616,3 +616,94 @@ def test_register_output_does_not_scan_existing_registrations(
     graph.register_output(node1, 1)
     with pytest.raises(ValueError, match="q_index already exists in output qubit indices"):
         graph.register_output(graph.add_node(), 1)
+
+
+def test_cancel_hadamard_pairs_keeps_input_and_moves_quantum_output() -> None:
+    graph = GraphState()
+    # Neither node indices nor insertion order specify the wire direction.
+    for node in (4, 1, 8, 3, 9):
+        graph.add_node(node, coordinate=(0, 0, node))
+    init = Initialization(axis=Axis.Y, tag="input")
+    graph.register_input(9, 2, init=init)
+    graph.register_output(1, 2)
+    flow = {8: {3}, 4: {1}, 9: {8}, 3: {4}}
+    for source, targets in flow.items():
+        graph.add_edge(source, next(iter(targets)))
+        graph.assign_meas_basis(source, PlannerMeasBasis(Plane.XY, 0))
+    graph.assign_meas_basis(8, PlannerMeasBasis(Plane.XZ, math.pi / 2))
+    graph.assign_meas_basis(3, PlannerMeasBasis(Plane.XY, math.tau))
+
+    assert graph.cancel_hadamard_pairs(flow) == {3: 9, 1: 9}
+    graph.check_canonical_form()
+    assert graph.nodes == {9}
+    assert graph.coordinates == {9: (0, 0, 9)}
+    assert graph.input_initializations == {9: init}
+    assert graph.output_node_indices == graph.input_node_indices == {9: 2}
+    assert graph.output_q_index_to_node == {2: 9}
+    assert not graph.meas_bases
+    assert not flow
+    assert graph.cancel_hadamard_pairs(flow) == {}
+
+
+def test_cancel_hadamard_pairs_transfers_later_basis_and_interactions() -> None:
+    later = PlannerMeasBasis(Plane.XY, math.pi / 4)
+    graph, _ = GraphState.from_graph(
+        range(6),
+        [(0, 1), (1, 2), (2, 3), (0, 4), (2, 5)],
+        inputs=[0, 4, 5],
+        outputs=[3, 4, 5],
+        meas_bases={0: AxisMeasBasis(Axis.X, Sign.PLUS), 1: PlannerMeasBasis(Plane.XY, 0), 2: later},
+    )
+    flow = {0: {1}, 1: {2}, 2: {3}}
+
+    assert graph.cancel_hadamard_pairs(flow) == {2: 0}
+    assert graph.edges == {(0, 3), (0, 4), (0, 5)}
+    assert graph.meas_bases == {0: later}
+    assert flow == {0: {3}}
+
+
+@pytest.mark.parametrize(
+    "barrier", ["negative", "rotation", "interaction", "shared_cz", "protected", "extra_correction"]
+)
+def test_cancel_hadamard_pairs_skips_non_identity_or_referenced_steps(barrier: str) -> None:
+    graph, _ = GraphState.from_graph(
+        range(4),
+        [(0, 1), (1, 2)],
+        inputs=[0, 3],
+        outputs=[2],
+        meas_bases=dict.fromkeys([0, 1, 3], AxisMeasBasis(Axis.X, Sign.PLUS)),
+    )
+    flow = {0: {1}, 1: {2}}
+    if barrier == "negative":
+        graph.assign_meas_basis(1, AxisMeasBasis(Axis.X, Sign.MINUS))
+    elif barrier == "rotation":
+        graph.assign_meas_basis(0, PlannerMeasBasis(Plane.XY, 1e-12))
+    elif barrier == "interaction":
+        graph.add_edge(1, 3)
+    elif barrier == "shared_cz":
+        graph.add_edge(0, 3)
+        graph.add_edge(2, 3)
+    elif barrier == "extra_correction":
+        flow[3] = {2}
+    protected = {2} if barrier == "protected" else set()
+    original_edges = graph.edges
+    original_flow = {source: set(targets) for source, targets in flow.items()}
+
+    assert graph.cancel_hadamard_pairs(flow, protected_nodes=protected) == {}
+    assert graph.edges == original_edges
+    assert flow == original_flow
+
+
+def test_cancel_hadamard_pairs_validates_flow_before_mutating() -> None:
+    graph, _ = GraphState.from_graph(
+        range(3),
+        [(0, 1), (1, 2)],
+        inputs=[0],
+        outputs=[2],
+        meas_bases=dict.fromkeys([0, 1], AxisMeasBasis(Axis.X, Sign.PLUS)),
+    )
+    flow = {0: {1}, 1: {2}, 3: {4}}
+    with pytest.raises(ValueError, match="outside the graph"):
+        graph.cancel_hadamard_pairs(flow)
+    assert graph.nodes == {0, 1, 2}
+    assert flow == {0: {1}, 1: {2}, 3: {4}}

@@ -2924,3 +2924,88 @@ def test_cat_ring_measurements_are_ordered_until_the_feedforward_is_backpropagat
         assert chain_times == sorted(set(chain_times))
     compiled = stim.Circuit(stim_compile(result.pattern, backpropagate=False))
     assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()
+
+
+def test_optimize_wire_teleportations_shortens_transversal_cnot_between_mpps() -> None:
+    # Two Bell checks per patch. The first control ZZ and target XX are
+    # random, so the cross-patch detector parities exercise both CNOTs.
+    text = """
+        RX 0 1
+        R 2 3
+        TICK
+        MPP X0*X1 Z0*Z1 X2*X3 Z2*Z3
+        TICK
+        CX 0 2 1 3
+        TICK
+        MPP X0*X1 Z0*Z1 X2*X3 Z2*Z3
+        DETECTOR[type=flag] rec[-4] rec[-8] rec[-6]
+        DETECTOR rec[-3] rec[-7]
+        DETECTOR rec[-2] rec[-6]
+        DETECTOR rec[-1] rec[-7] rec[-5]
+        TICK
+        M !0 1 2 3
+        OBSERVABLE_INCLUDE(0) rec[-4] rec[-3] rec[-7]
+    """
+    original = stim_text_to_ir(text)
+    ir = stim_text_to_ir(text, optimize_wire_teleportations=True)
+    assert (original.graph.number_of_nodes(), original.graph.number_of_edges()) == (32, 38)
+    assert (ir.graph.number_of_nodes(), ir.graph.number_of_edges()) == (28, 34)
+    assert len(ir.mpp_extractions) == 2
+    assert ir.mpp_legs == original.mpp_legs
+    assert ir.record_to_node == original.record_to_node
+    for i in range(2):
+        c0, t0 = (ir.mpp_legs[row][i][1] for row in (0, 2))
+        c3, t3 = (ir.mpp_legs[row][i][1] for row in (5, 7))
+        assert ir.feedforward.xflow[c0] == {c3}
+        assert ir.feedforward.xflow[t0] == {t3}
+        assert ir.graph.has_edge(t0, c3)
+        assert ir.feedforward.zflow is not None
+        assert t0 in ir.feedforward.zflow[c0]
+
+    scheduler = ir.make_scheduler()
+    scheduler.order_entanglement(ir.mpp_legs.values())
+    assert scheduler.solve_schedule()
+    compiled = stim.Circuit(stim_compile(ir.to_pattern(scheduler).pattern))
+    assert compiled.detector_error_model().num_errors == 0
+    assert compiled.num_detectors == 4
+    assert compiled.num_observables == 1
+    assert "DETECTOR[type=flag]" in str(compiled)
+    detectors, observable = compiled.reference_detector_and_observable_signs()
+    assert not detectors.any()
+    assert observable.tolist() == [True]
+
+
+def test_optimized_import_remaps_mpp_legs_and_terminal_record(tmp_path: Path) -> None:
+    text = "MPP Z0\nTICK\nMPP Z0\nTICK\nM 0\nDETECTOR rec[-2] rec[-1]"
+    path = tmp_path / "wire.stim"
+    path.write_text(text, encoding="utf-8")
+    ir = stim_file_to_ir(path, optimize_wire_teleportations=True)
+    data = ir.graph.input_q_index_to_node[0]
+    assert ir.graph.output_q_index_to_node[0] == ir.record_to_node[2] == data
+    assert ir.mpp_legs == {i: ((ir.record_to_node[i], data),) for i in (0, 1)}
+    assert ir.graph.neighbors(data) == {ir.record_to_node[0], ir.record_to_node[1]}
+    result = stim_file_to_pattern(path, optimize_wire_teleportations=True)
+    assert result.mpp_legs == ir.mpp_legs
+    assert result.record_to_node == ir.record_to_node
+    assert stim.Circuit(stim_compile(result.pattern)).detector_error_model().num_errors == 0
+
+
+def test_wire_optimization_respects_record_control_between_hadamards() -> None:
+    text = "RX 0 1\nTICK\nM 1\nTICK\nH 0\nTICK\nCX rec[-1] 0\nTICK\nH 0\nTICK\nMX 0\nDETECTOR rec[-1] rec[-2]"
+    result = stim_text_to_pattern(text, optimize_wire_teleportations=True)
+    assert result.pattern.frame.graphstate.number_of_edges() == 2
+    assert stim.Circuit(stim_compile(result.pattern)).detector_error_model().num_errors == 0
+
+
+def test_wire_optimization_keeps_cat_ring_and_flag() -> None:
+    text = "MPP[ancilla=cat] Z0*Z1*Z2\nTICK\nH 3\nTICK\nH 3"
+    original = stim_text_to_ir(text)
+    ir = stim_text_to_ir(text, optimize_wire_teleportations=True)
+    assert ir.graph.number_of_nodes() == original.graph.number_of_nodes() - 2
+    assert ir.mpp_cat_rings == original.mpp_cat_rings
+    assert ir.mpp_legs == original.mpp_legs
+    ring = ir.mpp_cat_rings[0]
+    for edge in ring.edges:
+        assert ir.graph.has_edge(*edge)
+    assert ir.feedforward.parity_check_group == [{ring.flag_node}]
+    assert ir.feedforward.parity_check_tags == [CAT_FLAG_TAG]

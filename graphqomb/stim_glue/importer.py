@@ -395,13 +395,14 @@ class _FragmentBuildResult:
     qubit_to_stim: dict[int, int]
 
 
-def stim_file_to_ir(
+def stim_file_to_ir(  # ruff:ignore[too-many-arguments]
     path: str | Path,
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     """Import a supported Stim file without scheduling; see `stim_circuit_to_ir`.
 
@@ -416,16 +417,18 @@ def stim_file_to_ir(
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
-def stim_text_to_ir(
+def stim_text_to_ir(  # ruff:ignore[too-many-arguments]
     text: str,
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     """Import supported Stim text without scheduling; see `stim_circuit_to_ir`.
 
@@ -440,16 +443,18 @@ def stim_text_to_ir(
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
-def stim_circuit_to_ir(
+def stim_circuit_to_ir(  # ruff:ignore[too-many-arguments]
     circuit: stim.Circuit,
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     """Import a supported Stim circuit without constructing or solving a scheduler.
 
@@ -477,6 +482,9 @@ def stim_circuit_to_ir(
         By default ``"single"``.
     merge_safe_ticks : `bool`, optional
         Merge TICK blocks when their removal preserves import semantics.
+    optimize_wire_teleportations : `bool`, optional
+        Cancel consecutive Hadamard teleportations on the composed graph,
+        including across TICK and MPP boundaries. Off by default.
 
     Returns
     -------
@@ -490,6 +498,7 @@ def stim_circuit_to_ir(
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
@@ -501,6 +510,7 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -523,6 +533,7 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
@@ -536,6 +547,7 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -558,6 +570,7 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
@@ -571,6 +584,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -641,7 +655,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     `graphqomb.stim_glue.compiler.stim_compile`, so post-selection flag
     detectors (``DETECTOR[type=flag]``) survive the import/export round trip.
 
-    TICK boundaries are optimization barriers: gates in different TICK blocks
+    By default TICK boundaries are optimization barriers: gates in different TICK blocks
     are never cancelled against each other or folded into an adjacent
     reset or measurement, so a finely ticked circuit can import to a much
     larger graph than the same instructions in fewer blocks. When
@@ -653,6 +667,11 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     grouping (one `StimMppExtraction` per block, block-level commutation
     validation, and the block's foliation structure). Node coordinates come
     out z-compressed because merged blocks share layers.
+
+    With optimize_wire_teleportations enabled, the importer calls
+    `GraphState.cancel_hadamard_pairs` after graph composition, even across
+    TICK boundaries. This leaves MPP blocks separate and keeps the coordinates
+    of surviving nodes. Recompute schedules and noise studies for this graph.
 
     Each reset lifetime also gets its own Stim qubit id internally, and the
     mpp_extractions metadata (supports, stim_to_column, and
@@ -696,6 +715,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
             y_foliation=y_foliation,
             mpp_ancilla=mpp_ancilla,
             merge_safe_ticks=merge_safe_ticks,
+            optimize_wire_teleportations=optimize_wire_teleportations,
         ),
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
@@ -723,6 +743,7 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     t_mode: Literal["measurement", "injection"] | None = None,
 ) -> StimImportIR:
     if coord_dims not in {2, 3}:
@@ -765,6 +786,8 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
 
     build = _fragments_from_blocks(analysis.blocks, context=context)
     fragment = _compose_fragments(build.fragments)
+    if optimize_wire_teleportations:
+        _optimize_wire_teleportations(fragment)
     fragment = _apply_single_measurements(
         fragment,
         analysis.direct_measurements,
@@ -2346,6 +2369,28 @@ def _merge_flow_into(flow: dict[int, set[int]], incoming: Mapping[int, set[int]]
     """
     for node, targets in incoming.items():
         flow.setdefault(node, set()).symmetric_difference_update(targets)
+
+
+def _optimize_wire_teleportations(fragment: _Fragment) -> None:
+    """Shorten data wires before resolving terminal readouts and deriving Z flow."""
+    protected = set(fragment.record_nodes.values())
+    for source, targets in fragment.zflow.items():
+        protected.add(source)
+        protected.update(targets)
+    for feedback in fragment.feedback_targets:
+        protected.add(feedback.node)
+        protected.update(feedback.past_neighbors)
+    # The ring itself is also a chain of X measurements. Its length and
+    # individual contacts are part of the fault-detection gadget.
+    for record, ring in fragment.cat_rings.items():
+        protected.update(ring.cat_nodes)
+        protected.update(ring.connectors)
+        protected.update(data for _, data in fragment.mpp_legs[record])
+
+    merged = fragment.graph.cancel_hadamard_pairs(fragment.xflow, protected_nodes=protected)
+    if merged:
+        for record, legs in fragment.mpp_legs.items():
+            fragment.mpp_legs[record] = tuple((ancilla, merged.get(data, data)) for ancilla, data in legs)
 
 
 def _apply_single_measurements(

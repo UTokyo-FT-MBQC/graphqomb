@@ -19,8 +19,10 @@ from __future__ import annotations
 import abc
 import functools
 import itertools
+import math
 import operator
 from abc import ABC
+from collections import Counter
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from types import MappingProxyType
@@ -752,6 +754,115 @@ class GraphState(BaseGraphState):
         if self.__unmeasured_non_outputs:
             msg = "All non-output nodes must have measurement basis."
             raise ValueError(msg)
+
+    def cancel_hadamard_pairs(
+        self, xflow: dict[int, set[int]], *, protected_nodes: AbstractSet[int] = frozenset()
+    ) -> dict[int, int]:
+        r"""Cancel consecutive Hadamard teleportations on wires in place.
+
+        On a wire ``u -> v -> w``, two positive X measurements implement
+        :math:`J(0)J(0)=I` if the middle node has no other interactions.
+        The node ``u`` keeps its input and coordinate and takes over the
+        measurement, outgoing flow, other CZs and output index of ``w``.
+        The two original measurement outcomes at ``u`` and ``v`` disappear.
+        Endpoints already adjacent or sharing another neighbor are left
+        separate to preserve distinct CZ interactions.
+
+        Call this on a canonical graph with its wire flow, before deriving
+        Z corrections, adding feedback or building a scheduler. Protect any
+        nodes whose outcomes or positions are referenced elsewhere. The
+        rewrite preserves the ideal operation and changes noise locations.
+
+        Parameters
+        ----------
+        xflow : `dict`\[`int`, `set`\[`int`\]\]
+            Wire successors, updated together with the graph. Only single
+            successors along graph edges with a unique predecessor qualify.
+        protected_nodes : `collections.abc.Set`\[`int`\], optional
+            Skip a triple if any of its three nodes is protected.
+
+        Returns
+        -------
+        `dict`\[`int`, `int`\]
+            Map from each merged endpoint ``w`` to its surviving node ``u``.
+            The removed middle nodes have no surviving counterpart.
+
+        Raises
+        ------
+        ValueError
+            If the graph is not canonical or the flow refers to missing nodes.
+        """
+        self.check_canonical_form()
+        incoming = Counter(target for targets in xflow.values() for target in targets)
+        if not self.__nodes.issuperset(xflow) or not self.__nodes.issuperset(incoming):
+            msg = "Wire flow contains nodes outside the graph."
+            raise ValueError(msg)
+        successor = {
+            source: target
+            for source, targets in xflow.items()
+            if len(targets) == 1
+            for target in targets
+            if incoming[target] == 1 and target in self.__neighbors[source]
+        }
+        merged: dict[int, int] = {}
+        # Walk each path from its input, independently of node numbering.
+        # After a contraction the next pair starts at the same surviving node.
+        for head in sorted(successor.keys() - set(successor.values())):
+            node = head
+            while node in successor:
+                middle = successor[node]
+                end = successor.get(middle)
+                if end is None:
+                    break
+                if not self._can_cancel_hadamards(node, middle, end, protected_nodes):
+                    node = middle
+                    continue
+                self._merge_wire_end(node, middle, end)
+                merged[end] = node
+                del xflow[middle], xflow[node]
+                if end in xflow:
+                    xflow[node] = xflow.pop(end)
+                if end not in successor:
+                    break
+                successor[node] = successor[end]
+        return merged
+
+    def _can_cancel_hadamards(self, node: int, middle: int, end: int, protected: AbstractSet[int]) -> bool:
+        if not protected.isdisjoint((node, middle, end)):
+            return False
+        if middle in self.__input_node_indices or end in self.__input_node_indices:
+            return False
+        for source in (node, middle):
+            basis = self.__meas_bases.get(source)
+            if source in self.__output_node_indices or basis is None:
+                return False
+            # An arbitrarily small nonzero rotation must survive this rewrite.
+            angle = basis.angle % math.tau
+            if not ((basis.plane is Plane.XY and angle == 0) or (basis.plane is Plane.XZ and angle == math.pi / 2)):
+                return False
+        # Leave triangles and coincident CZs alone. This keeps every external
+        # interaction distinct, including individual legs of a parity check.
+        return (
+            self.__neighbors[middle] == {node, end}
+            and node not in self.__neighbors[end]
+            and self.__neighbors[node].isdisjoint(self.__neighbors[end] - {middle})
+        )
+
+    def _merge_wire_end(self, node: int, middle: int, end: int) -> None:
+        self.remove_node(middle)
+        neighbors = self.neighbors(end)
+        basis = self.__meas_bases.get(end)
+        output = self.__output_node_indices.get(end)
+        self.remove_node(end)
+        if output is not None:
+            self.register_output(node, output)
+        if basis is None:
+            # An unmeasured endpoint is necessarily a registered output.
+            del self.__meas_bases[node]
+        else:
+            self.assign_meas_basis(node, basis)
+        for neighbor in neighbors:
+            self.add_edge(node, neighbor)
 
     def expand_local_cliffords(self) -> ExpansionMaps:
         r"""Expand local Clifford operators applied on the input and output nodes.
