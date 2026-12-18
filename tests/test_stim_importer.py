@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import operator
 import re
 import warnings
@@ -15,10 +16,11 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_array
 
+from graphqomb import clifford_algebra
 from graphqomb.command import TICK, E, M
-from graphqomb.common import Axis, AxisMeasBasis, Sign
-from graphqomb.feedforward import inverse_dag_from_dag
-from graphqomb.graphstate import odd_neighbors
+from graphqomb.common import Axis, AxisMeasBasis, Initialization, Plane, PlannerMeasBasis, Sign
+from graphqomb.feedforward import Feedforward, inverse_dag_from_dag
+from graphqomb.graphstate import GraphState, odd_neighbors
 from graphqomb.noise_model import DepolarizingNoiseModel, MeasurementFlipNoiseModel
 from graphqomb.pattern import is_runnable
 from graphqomb.ptn_format import dumps as ptn_dumps
@@ -2926,6 +2928,114 @@ def test_cat_ring_measurements_are_ordered_until_the_feedforward_is_backpropagat
     assert not np.asarray(compiled.compile_detector_sampler(seed=5).sample(64)).any()
 
 
+def test_cancel_hadamard_pairs_keeps_input_and_moves_quantum_output() -> None:
+    graph = GraphState()
+    # Neither node indices nor insertion order specify the wire direction.
+    for node in (4, 1, 8, 3, 9):
+        graph.add_node(node, coordinate=(0, 0, node))
+    init = Initialization(axis=Axis.Y, tag="input")
+    graph.register_input(9, 2, init=init)
+    graph.register_output(1, 2)
+    flow = {8: {3}, 4: {1}, 9: {8}, 3: {4}}
+    for source, targets in flow.items():
+        graph.add_edge(source, next(iter(targets)))
+        graph.assign_meas_basis(source, PlannerMeasBasis(Plane.XY, 0))
+    graph.assign_meas_basis(8, PlannerMeasBasis(Plane.XZ, math.pi / 2))
+    graph.assign_meas_basis(3, PlannerMeasBasis(Plane.XY, math.tau))
+
+    wire_flow = Feedforward(flow)
+    assert importer._cancel_hadamard_pairs(graph, wire_flow, protected_nodes=set()) == {3: 9, 1: 9}
+    graph.check_canonical_form()
+    assert graph.nodes == {9}
+    assert graph.coordinates == {9: (0, 0, 9)}
+    assert graph.input_initializations == {9: init}
+    assert graph.output_node_indices == graph.input_node_indices == {9: 2}
+    assert graph.output_q_index_to_node == {2: 9}
+    assert not graph.meas_bases
+    assert not wire_flow.xflow
+    assert importer._cancel_hadamard_pairs(graph, wire_flow, protected_nodes=set()) == {}
+
+
+def test_cancel_hadamard_pairs_transfers_later_basis_and_interactions() -> None:
+    later = PlannerMeasBasis(Plane.XY, math.pi / 4)
+    graph, _ = GraphState.from_graph(
+        range(6),
+        [(0, 1), (1, 2), (2, 3), (0, 4), (2, 5)],
+        inputs=[0, 4, 5],
+        outputs=[3, 4, 5],
+        meas_bases={0: AxisMeasBasis(Axis.X, Sign.PLUS), 1: PlannerMeasBasis(Plane.XY, 0), 2: later},
+    )
+    flow = {0: {1}, 1: {2}, 2: {3}}
+
+    wire_flow = Feedforward(flow)
+    assert importer._cancel_hadamard_pairs(graph, wire_flow, protected_nodes=set()) == {2: 0}
+    assert graph.edges == {(0, 3), (0, 4), (0, 5)}
+    assert graph.meas_bases == {0: later}
+    assert wire_flow.xflow == {0: {3}}
+
+
+@pytest.mark.parametrize(
+    "barrier",
+    ["negative", "rotation", "wrong_axis", "interaction", "shared_cz", "triangle", "protected", "extra_correction"],
+)
+def test_cancel_hadamard_pairs_skips_non_identity_or_referenced_steps(barrier: str) -> None:
+    graph, _ = GraphState.from_graph(
+        range(4),
+        [(0, 1), (1, 2)],
+        inputs=[0, 3],
+        outputs=[2],
+        meas_bases=dict.fromkeys([0, 1, 3], AxisMeasBasis(Axis.X, Sign.PLUS)),
+    )
+    flow = {0: {1}, 1: {2}}
+    if barrier == "negative":
+        graph.assign_meas_basis(1, AxisMeasBasis(Axis.X, Sign.MINUS))
+    elif barrier == "rotation":
+        graph.assign_meas_basis(0, PlannerMeasBasis(Plane.XY, 1e-12))
+    elif barrier == "wrong_axis":
+        graph.assign_meas_basis(0, AxisMeasBasis(Axis.Z, Sign.PLUS))
+    elif barrier == "triangle":
+        graph.add_edge(0, 2)
+    elif barrier == "interaction":
+        graph.add_edge(1, 3)
+    elif barrier == "shared_cz":
+        graph.add_edge(0, 3)
+        graph.add_edge(2, 3)
+    elif barrier == "extra_correction":
+        flow[3] = {2}
+    protected = {2} if barrier == "protected" else set()
+    original_edges = graph.edges
+    wire_flow = Feedforward(flow)
+
+    assert importer._cancel_hadamard_pairs(graph, wire_flow, protected_nodes=protected) == {}
+    assert graph.edges == original_edges
+    assert wire_flow.xflow == flow
+
+
+@pytest.mark.parametrize(
+    ("wire_flow", "message"),
+    [
+        (Feedforward({0: {1}, 1: {2}, 3: {4}}), "outside the graph"),
+        (Feedforward({0: {1}, 1: {2}}, zflow={0: {2}}), "unannotated"),
+        (Feedforward({0: {1}, 1: {2}}, cflow={0: {2: clifford_algebra.S}}), "unannotated"),
+        (Feedforward({0: {1}, 1: {2}}, parity_check_group=[{1}]), "unannotated"),
+        (Feedforward({0: {1}, 1: {2}}, logical_observables={0: {1}}), "unannotated"),
+    ],
+)
+def test_cancel_hadamard_pairs_validates_flow_before_mutating(wire_flow: Feedforward, message: str) -> None:
+    graph, _ = GraphState.from_graph(
+        range(3),
+        [(0, 1), (1, 2)],
+        inputs=[0],
+        outputs=[2],
+        meas_bases=dict.fromkeys([0, 1], AxisMeasBasis(Axis.X, Sign.PLUS)),
+    )
+    flow = {source: set(targets) for source, targets in wire_flow.xflow.items()}
+    with pytest.raises(ValueError, match=message):
+        importer._cancel_hadamard_pairs(graph, wire_flow, protected_nodes=set())
+    assert graph.nodes == {0, 1, 2}
+    assert wire_flow.xflow == flow
+
+
 def test_optimize_wire_teleportations_shortens_transversal_cnot_between_mpps() -> None:
     # Two Bell checks per patch. The first control ZZ and target XX are
     # random, so the cross-patch detector parities exercise both CNOTs.
@@ -2994,6 +3104,18 @@ def test_wire_optimization_respects_record_control_between_hadamards() -> None:
     text = "RX 0 1\nTICK\nM 1\nTICK\nH 0\nTICK\nCX rec[-1] 0\nTICK\nH 0\nTICK\nMX 0\nDETECTOR rec[-1] rec[-2]"
     result = stim_text_to_pattern(text, optimize_wire_teleportations=True)
     assert result.pattern.frame.graphstate.number_of_edges() == 2
+    assert stim.Circuit(stim_compile(result.pattern)).detector_error_model().num_errors == 0
+
+
+def test_wire_optimization_preserves_z_correction_on_reused_wire() -> None:
+    text = "MX 0\nTICK\nH 0\nTICK\nH 0\nTICK\nMX 0\nDETECTOR rec[-1] rec[-2]"
+    ir = stim_text_to_ir(text, optimize_wire_teleportations=True)
+    source = ir.record_to_node[0]
+    continuation = ir.graph.input_q_index_to_node[ir.stim_to_final_qubit[0]]
+    assert ir.feedforward.zflow is not None
+    assert ir.feedforward.zflow[source] == {continuation}
+    assert ir.graph.number_of_edges() == 2
+    result = stim_text_to_pattern(text, optimize_wire_teleportations=True)
     assert stim.Circuit(stim_compile(result.pattern)).detector_error_model().num_errors == 0
 
 

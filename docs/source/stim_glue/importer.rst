@@ -125,11 +125,10 @@ records and Z corrections on the shortened graph. Use the returned
 node mappings and build a fresh schedule. The set of physical faults
 can change, so noisy results require a new evaluation.
 
-For a graph built directly from gates, call
-:meth:`~graphqomb.graphstate.GraphState.cancel_hadamard_pairs` with its
-wire X flow before deriving Z corrections or scheduling. The method
-updates both arguments in place. Use the import option for a Stim circuit
-so that the importer also handles its annotations.
+This optimization relies on the importer's wire construction and record
+mappings. In a general graph, an X correction can represent feedback
+instead of a wire step, so the same local graph structure alone does
+not justify cancelling the measurements.
 
 Initial reset instructions
 --------------------------

@@ -90,3 +90,9 @@ def test_is_close_angle_tolerance_boundary() -> None:
     assert not is_close_angle(2e-9, 0, atol=1e-9)
     assert is_close_angle(2e-9, 0, atol=5e-9)
     assert isinstance(is_close_angle(0, 0), bool)
+
+
+@pytest.mark.parametrize("angle", [-1e-20, 1e-20])
+def test_is_close_angle_zero_tolerance_preserves_small_rotations(angle: float) -> None:
+    assert not is_close_angle(angle, 0, atol=0)
+    assert not is_close_angle(0, angle, atol=0)

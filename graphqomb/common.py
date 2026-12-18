@@ -321,7 +321,9 @@ def is_close_angle(angle: float, target: float, atol: float = 1e-9) -> bool:
     """
     if not (math.isfinite(angle) and math.isfinite(target)):
         return False
-    diff_angle = (angle - target) % (2 * math.pi)
+    # A tiny negative difference can round to exactly 2*pi under modulo,
+    # then fold back to zero even when the caller requires an exact match.
+    diff_angle = abs(angle - target) % (2 * math.pi)
 
     if diff_angle > math.pi:
         diff_angle = 2 * math.pi - diff_angle
