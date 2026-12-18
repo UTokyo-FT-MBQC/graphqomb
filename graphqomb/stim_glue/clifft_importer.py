@@ -28,6 +28,7 @@ def clifft_text_to_ir(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     r"""Import Stim text extended with T and T_DAG without scheduling or lowering.
 
@@ -44,6 +45,9 @@ def clifft_text_to_ir(  # ruff:ignore[too-many-arguments]
         ``"injection"`` consumes a scheduled T|+> resource through a ZZ probe
         and conditional S, so all measurements are Pauli. T_DAG uses the
         opposite signs. By default ``"measurement"``.
+    optimize_wire_teleportations : `bool`, optional
+        Cancel adjacent Hadamard teleportations on graph wires before T
+        injection and scheduling. Defaults to False. This changes noise sites.
 
     Returns
     -------
@@ -72,6 +76,7 @@ def clifft_text_to_ir(  # ruff:ignore[too-many-arguments]
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
@@ -83,6 +88,7 @@ def clifft_file_to_ir(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     """Import a Stim+T file without scheduling; see `clifft_text_to_ir`.
 
@@ -98,6 +104,7 @@ def clifft_file_to_ir(  # ruff:ignore[too-many-arguments]
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
@@ -110,6 +117,7 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -129,6 +137,9 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
         ``"injection"`` consumes a scheduled T|+> resource through a ZZ probe
         and conditional S, so all measurements are Pauli. T_DAG uses the
         opposite signs. By default ``"measurement"``.
+    optimize_wire_teleportations : `bool`, optional
+        Cancel adjacent Hadamard teleportations on graph wires before T
+        injection and scheduling. Defaults to False. This changes noise sites.
 
     Returns
     -------
@@ -151,6 +162,7 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
             y_foliation=y_foliation,
             mpp_ancilla=mpp_ancilla,
             merge_safe_ticks=merge_safe_ticks,
+            optimize_wire_teleportations=optimize_wire_teleportations,
         ),
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
@@ -166,6 +178,7 @@ def clifft_file_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -184,6 +197,7 @@ def clifft_file_to_pattern(  # ruff:ignore[too-many-arguments]
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )

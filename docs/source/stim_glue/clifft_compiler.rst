@@ -40,6 +40,14 @@ Stim-import subset extended by ``T`` and ``T_DAG``. It offers two lowerings:
    )
    sample = clifft.sample(clifft.compile(text), shots=4096, seed=17)
 
+All four Clifford+T import functions accept
+``optimize_wire_teleportations=True`` as in :doc:`importer`. The importer
+cancels adjacent Hadamard teleportations after graph composition and
+before T injection. For example, the final Hadamard of the T gadget can
+cancel a following H while retaining the non-Pauli rotation. This option
+defaults to ``False`` and is independent of ``merge_safe_ticks``. Rebuild
+the schedule and re-evaluate noise on the shortened graph.
+
 Write each T instruction on its own line, including inside REPEAT blocks.
 Other Clifft extensions, such as arbitrary rotations, are not imported.
 Source noise is removed by import. MBQC noise must be supplied separately

@@ -293,6 +293,18 @@ def test_assign_meas_basis(graph: GraphState) -> None:
     assert math.isclose(graph.meas_bases[node_index].angle, 0.5 * math.pi)
 
 
+def test_clear_meas_basis_updates_canonical_form(canonical_graph: GraphState) -> None:
+    node = next(iter(canonical_graph.input_node_indices))
+    canonical_graph.clear_meas_basis(node)
+    assert node not in canonical_graph.meas_bases
+    with pytest.raises(ValueError, match="All non-output nodes"):
+        canonical_graph.check_canonical_form()
+
+    canonical_graph.register_output(node, 1)
+    canonical_graph.check_canonical_form()
+    assert canonical_graph.output_node_indices[node] == 1
+
+
 def test_check_canonical_form_true(canonical_graph: GraphState) -> None:
     """Test if the graph is in canonical form."""
     canonical_graph.check_canonical_form()

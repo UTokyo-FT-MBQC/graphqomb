@@ -12,7 +12,9 @@ This module provides:
 
 from __future__ import annotations
 
+import math
 import warnings
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -21,7 +23,7 @@ from typing import TYPE_CHECKING, Literal
 import stim
 
 from graphqomb.circuit import Circuit, CircuitScheduleStrategy, _circuit2graph_context, _validate_schedule_strategy
-from graphqomb.common import Axis, AxisMeasBasis, Initialization, Sign
+from graphqomb.common import Axis, AxisMeasBasis, Initialization, Plane, Sign, determine_pauli_axis, is_close_angle
 from graphqomb.feedforward import Feedforward, pauli_simplification
 from graphqomb.gates import CZ, J
 from graphqomb.graphstate import GraphState, compose_into, odd_neighbors
@@ -49,7 +51,7 @@ from graphqomb.stim_glue._t_gates import T_ANGLES, inject_t_measurements
 from graphqomb.stim_glue.transpiler import STIM_GATE_J_ANGLES, UnsupportedInstructionError, transpile
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Mapping, MutableMapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from graphqomb.pattern import Pattern
@@ -303,11 +305,13 @@ def _wrap_pattern(ir: StimImportIR, pattern: Pattern) -> StimImportResult:
 @dataclass(frozen=True)
 class _Fragment:
     graph: GraphState
-    xflow: dict[int, set[int]]
+    wire_flow: Feedforward
     record_nodes: dict[int, int]
     feedback_targets: tuple[_FeedbackTarget, ...] = ()
     mpp_extractions: tuple[StimMppExtraction, ...] = ()
-    zflow: dict[int, set[int]] = field(default_factory=dict)
+    # Corrections on re-prepared wires supplement the Z flow derived from
+    # wire_flow.xflow after composition and optional wire cancellation.
+    continuation_zflow: dict[int, set[int]] = field(default_factory=dict)
     # Record index of each Pauli product measured through a cat ring -> that ring.
     # The corrected record of each closing connector is a parity check.
     cat_rings: dict[int, MppCatRing] = field(default_factory=dict)
@@ -395,13 +399,14 @@ class _FragmentBuildResult:
     qubit_to_stim: dict[int, int]
 
 
-def stim_file_to_ir(
+def stim_file_to_ir(  # ruff:ignore[too-many-arguments]
     path: str | Path,
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     """Import a supported Stim file without scheduling; see `stim_circuit_to_ir`.
 
@@ -416,16 +421,18 @@ def stim_file_to_ir(
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
-def stim_text_to_ir(
+def stim_text_to_ir(  # ruff:ignore[too-many-arguments]
     text: str,
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     """Import supported Stim text without scheduling; see `stim_circuit_to_ir`.
 
@@ -440,16 +447,18 @@ def stim_text_to_ir(
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
-def stim_circuit_to_ir(
+def stim_circuit_to_ir(  # ruff:ignore[too-many-arguments]
     circuit: stim.Circuit,
     *,
     coord_dims: int = 2,
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
     """Import a supported Stim circuit without constructing or solving a scheduler.
 
@@ -477,6 +486,9 @@ def stim_circuit_to_ir(
         By default ``"single"``.
     merge_safe_ticks : `bool`, optional
         Merge TICK blocks when their removal preserves import semantics.
+    optimize_wire_teleportations : `bool`, optional
+        Cancel consecutive Hadamard teleportations on the composed graph,
+        including across TICK and MPP boundaries. Off by default.
 
     Returns
     -------
@@ -490,6 +502,7 @@ def stim_circuit_to_ir(
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
     )
 
 
@@ -501,6 +514,7 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -523,6 +537,7 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
@@ -536,6 +551,7 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -558,6 +574,7 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
         y_foliation=y_foliation,
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
@@ -571,6 +588,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -641,7 +659,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     `graphqomb.stim_glue.compiler.stim_compile`, so post-selection flag
     detectors (``DETECTOR[type=flag]``) survive the import/export round trip.
 
-    TICK boundaries are optimization barriers: gates in different TICK blocks
+    By default TICK boundaries are optimization barriers: gates in different TICK blocks
     are never cancelled against each other or folded into an adjacent
     reset or measurement, so a finely ticked circuit can import to a much
     larger graph than the same instructions in fewer blocks. When
@@ -653,6 +671,11 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     grouping (one `StimMppExtraction` per block, block-level commutation
     validation, and the block's foliation structure). Node coordinates come
     out z-compressed because merged blocks share layers.
+
+    With optimize_wire_teleportations enabled, the importer cancels pairs
+    of Hadamard teleportations after graph composition, even across
+    TICK boundaries. This leaves MPP blocks separate and keeps the coordinates
+    of surviving nodes. Recompute schedules and noise studies for this graph.
 
     Each reset lifetime also gets its own Stim qubit id internally, and the
     mpp_extractions metadata (supports, stim_to_column, and
@@ -696,6 +719,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
             y_foliation=y_foliation,
             mpp_ancilla=mpp_ancilla,
             merge_safe_ticks=merge_safe_ticks,
+            optimize_wire_teleportations=optimize_wire_teleportations,
         ),
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
@@ -723,6 +747,7 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
     y_foliation: YFoliation = YFoliation.TYPE_I,
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
+    optimize_wire_teleportations: bool = False,
     t_mode: Literal["measurement", "injection"] | None = None,
 ) -> StimImportIR:
     if coord_dims not in {2, 3}:
@@ -765,6 +790,8 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
 
     build = _fragments_from_blocks(analysis.blocks, context=context)
     fragment = _compose_fragments(build.fragments)
+    if optimize_wire_teleportations:
+        _optimize_wire_teleportations(fragment)
     fragment = _apply_single_measurements(
         fragment,
         analysis.direct_measurements,
@@ -1745,7 +1772,7 @@ def _reuse_fragment(  # ruff:ignore[too-many-arguments]
         stim_to_qubit[measurement.stim_id] = new_qubit
         qubit_to_stim[new_qubit] = measurement.stim_id
 
-    return _Fragment(graph=graph, xflow=xflow, record_nodes=record_nodes, zflow=zflow)
+    return _Fragment(graph=graph, wire_flow=Feedforward(xflow), record_nodes=record_nodes, continuation_zflow=zflow)
 
 
 def _feedback_fragment(
@@ -1766,7 +1793,7 @@ def _feedback_fragment(
 
     return _Fragment(
         graph=graph,
-        xflow={},
+        wire_flow=Feedforward({}),
         record_nodes={},
         feedback_targets=tuple(
             _FeedbackTarget(
@@ -1793,7 +1820,7 @@ def _identity_fragment(context: _ImportContext) -> _Fragment:
         graph.register_output(node, qubit_index)
     return _Fragment(
         graph=graph,
-        xflow={},
+        wire_flow=Feedforward({}),
         record_nodes={},
     )
 
@@ -1825,7 +1852,7 @@ def _new_wire_fragment(
         qubit = stim_to_qubit[stim_id]
         graph.register_input(node, qubit, init=context.input_initializations[stim_id])
         graph.register_output(node, qubit)
-    return _Fragment(graph=graph, xflow={}, record_nodes={})
+    return _Fragment(graph=graph, wire_flow=Feedforward({}), record_nodes={})
 
 
 def _unitary_fragment(  # ruff:ignore[too-many-arguments]
@@ -1857,7 +1884,7 @@ def _unitary_fragment(  # ruff:ignore[too-many-arguments]
     return (
         _Fragment(
             graph=graph,
-            xflow=xflow,
+            wire_flow=Feedforward(xflow),
             record_nodes={},
         ),
         z_base + z_span,
@@ -2011,7 +2038,7 @@ def _mpp_fragment(
     )
     return _Fragment(
         graph=fragment.graph,
-        xflow=fragment.xflow,
+        wire_flow=fragment.wire_flow,
         record_nodes=fragment.record_nodes,
         mpp_extractions=(extraction,),
         cat_rings=fragment.cat_rings,
@@ -2118,7 +2145,7 @@ def _mpp_graph_fragment(  # ruff:ignore[too-many-arguments]
         mpp_legs[record_indices[row]] = tuple(zip(leg_ancillas, legs, strict=True))
     return _Fragment(
         graph=result.graph,
-        xflow=xflow,
+        wire_flow=Feedforward(xflow),
         record_nodes={record_indices[row]: node for row, node in result.ancilla_nodes.items()},
         cat_rings=cat_rings,
         mpp_legs=mpp_legs,
@@ -2302,8 +2329,8 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
     """
     first = fragments[0]
     graph = first.graph
-    xflow = {node: set(targets) for node, targets in first.xflow.items()}
-    zflow = {node: set(targets) for node, targets in first.zflow.items()}
+    wire_flow = Feedforward(first.wire_flow.xflow)
+    zflow = {node: set(targets) for node, targets in first.continuation_zflow.items()}
     record_nodes = dict(first.record_nodes)
     feedback_targets = list(first.feedback_targets)
     mpp_extractions = list(first.mpp_extractions)
@@ -2319,25 +2346,25 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
             )
         for record_index, legs in fragment.mpp_legs.items():
             mpp_legs[record_index] = tuple((node_map2[ancilla], node_map2[data]) for ancilla, data in legs)
-        _merge_flow_into(xflow, _remap_flow(fragment.xflow, node_map2))
-        _merge_flow_into(zflow, _remap_flow(fragment.zflow, node_map2))
+        _merge_flow_into(wire_flow.xflow, _remap_flow(fragment.wire_flow.xflow, node_map2))
+        _merge_flow_into(zflow, _remap_flow(fragment.continuation_zflow, node_map2))
         record_nodes.update(_remap_record_nodes(fragment.record_nodes, node_map2))
         feedback_targets.extend(_capture_feedback_targets(fragment.feedback_targets, node_map2, graph))
         mpp_extractions.extend(fragment.mpp_extractions)
 
     return _Fragment(
         graph=graph,
-        xflow=xflow,
+        wire_flow=wire_flow,
         record_nodes=record_nodes,
         feedback_targets=tuple(feedback_targets),
         mpp_extractions=tuple(mpp_extractions),
-        zflow=zflow,
+        continuation_zflow=zflow,
         cat_rings=cat_rings,
         mpp_legs=mpp_legs,
     )
 
 
-def _merge_flow_into(flow: dict[int, set[int]], incoming: Mapping[int, set[int]]) -> None:
+def _merge_flow_into(flow: MutableMapping[int, set[int]], incoming: Mapping[int, set[int]]) -> None:
     """XOR the incoming correction flow into ``flow`` in place.
 
     Flow sources are measured nodes private to one fragment, so today the two
@@ -2346,6 +2373,126 @@ def _merge_flow_into(flow: dict[int, set[int]], incoming: Mapping[int, set[int]]
     """
     for node, targets in incoming.items():
         flow.setdefault(node, set()).symmetric_difference_update(targets)
+
+
+def _optimize_wire_teleportations(fragment: _Fragment) -> None:
+    """Shorten data wires before resolving terminal readouts and deriving Z flow."""
+    protected = set(fragment.record_nodes.values())
+    for source, targets in fragment.continuation_zflow.items():
+        protected.add(source)
+        protected.update(targets)
+    for feedback in fragment.feedback_targets:
+        protected.add(feedback.node)
+        protected.update(feedback.past_neighbors)
+    # The ring itself is also a chain of X measurements. Its length and
+    # individual contacts are part of the fault-detection gadget.
+    for record, ring in fragment.cat_rings.items():
+        protected.update(ring.cat_nodes)
+        protected.update(ring.connectors)
+        protected.update(data for _, data in fragment.mpp_legs[record])
+
+    merged = _cancel_hadamard_pairs(fragment.graph, fragment.wire_flow, protected_nodes=protected)
+    if merged:
+        for record, legs in fragment.mpp_legs.items():
+            fragment.mpp_legs[record] = tuple((ancilla, merged.get(data, data)) for ancilla, data in legs)
+
+
+def _cancel_hadamard_pairs(
+    graph: GraphState, wire_flow: Feedforward, *, protected_nodes: AbstractSet[int]
+) -> dict[int, int]:
+    """Cancel consecutive J(0) steps on the importer's composed wires in place.
+
+    Only the importer knows which outcomes and interactions are referenced
+    elsewhere. Its wire successors are available before feedback, parity
+    annotations and derived Z corrections change their meaning.
+
+    Returns
+    -------
+    dict
+        Each merged endpoint mapped to the surviving node of its wire.
+
+    Raises
+    ------
+    ValueError
+        If the graph is noncanonical or the feedforward is not a wire flow.
+    """
+    graph.check_canonical_form()
+    if wire_flow.zflow is not None or wire_flow.cflow or wire_flow.parity_check_group or wire_flow.logical_observables:
+        msg = "Hadamard cancellation requires the importer's unannotated wire flow."
+        raise ValueError(msg)
+    xflow: MutableMapping[int, set[int]] = wire_flow.xflow
+    incoming = Counter(target for targets in xflow.values() for target in targets)
+    nodes = graph.nodes
+    if not nodes.issuperset(xflow) or not nodes.issuperset(incoming):
+        msg = "Wire flow contains nodes outside the graph."
+        raise ValueError(msg)
+
+    inputs = graph.input_node_indices
+    outputs = graph.output_node_indices
+    successor = {
+        source: target
+        for source, targets in xflow.items()
+        if len(targets) == 1 and source not in outputs and source not in protected_nodes
+        for target in targets
+        if incoming[target] == 1
+        and target not in inputs
+        and target not in protected_nodes
+        and target in graph.neighbors(source)
+    }
+    merged: dict[int, int] = {}
+    # Walk in wire order regardless of node numbering. After a contraction
+    # the next pair starts at the same surviving node.
+    for head in sorted(successor.keys() - set(successor.values())):
+        node = head
+        middle = successor[head]
+        while middle in successor:
+            end = successor[middle]
+            if not _can_cancel_hadamards(graph, node, middle, end):
+                node, middle = middle, end
+                continue
+            _merge_wire_end(graph, node, middle, end, outputs.get(end))
+            merged[end] = node
+            del xflow[middle], xflow[node]
+            if end in xflow:
+                xflow[node] = xflow.pop(end)
+            if end not in successor:
+                break
+            middle = successor[end]
+    return merged
+
+
+def _can_cancel_hadamards(graph: GraphState, node: int, middle: int, end: int) -> bool:
+    for source in (node, middle):
+        basis = graph.meas_bases[source]
+        if determine_pauli_axis(basis) is not Axis.X:
+            return False
+        # Only positive X implements J(0). Preserve even a tiny rotation.
+        positive_angle = math.pi / 2 if basis.plane is Plane.XZ else 0.0
+        if not is_close_angle(basis.angle, positive_angle, atol=0):
+            return False
+    # Keep all external interactions distinct, including individual MPP legs.
+    neighbors = graph.neighbors(end)
+    return (
+        graph.neighbors(middle) == {node, end}
+        and node not in neighbors
+        and graph.neighbors(node).isdisjoint(neighbors - {middle})
+    )
+
+
+def _merge_wire_end(graph: GraphState, node: int, middle: int, end: int, output: int | None) -> None:
+    """Keep the first node's input and coordinate and take over the last node's readout and CZs."""
+    graph.remove_node(middle)
+    neighbors = graph.neighbors(end)
+    basis = graph.meas_bases.get(end)
+    graph.remove_node(end)
+    if output is not None:
+        graph.register_output(node, output)
+    if basis is None:
+        graph.clear_meas_basis(node)
+    else:
+        graph.assign_meas_basis(node, basis)
+    for neighbor in neighbors:
+        graph.add_edge(node, neighbor)
 
 
 def _apply_single_measurements(
@@ -2367,11 +2514,11 @@ def _apply_single_measurements(
 
     return _Fragment(
         graph=fragment.graph,
-        xflow=fragment.xflow,
+        wire_flow=fragment.wire_flow,
         record_nodes=record_nodes,
         feedback_targets=fragment.feedback_targets,
         mpp_extractions=fragment.mpp_extractions,
-        zflow=fragment.zflow,
+        continuation_zflow=fragment.continuation_zflow,
         cat_rings=fragment.cat_rings,
         mpp_legs=fragment.mpp_legs,
     )
@@ -2382,9 +2529,9 @@ def _flows_with_feedback(
     *,
     zero_record_indices: frozenset[int],
 ) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
-    xflow = {node: set(targets) for node, targets in fragment.xflow.items()}
-    zflow = {node: odd_neighbors(targets, fragment.graph) for node, targets in fragment.xflow.items()}
-    for node, targets in fragment.zflow.items():
+    xflow = {node: set(targets) for node, targets in fragment.wire_flow.xflow.items()}
+    zflow = {node: odd_neighbors(targets, fragment.graph) for node, targets in fragment.wire_flow.xflow.items()}
+    for node, targets in fragment.continuation_zflow.items():
         # Explicit entries carry the post-measurement continuation corrections.
         zflow.setdefault(node, set()).symmetric_difference_update(targets)
 

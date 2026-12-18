@@ -88,6 +88,48 @@ and pass its ``result.circuit`` to this importer. Record references already
 include any readout permutation; Pauli feedback follows the ordinary
 ``xflow``/``zflow`` import path.
 
+Cancelling Hadamard pairs
+-------------------------
+
+Pass ``optimize_wire_teleportations=True`` to a Stim or Clifford+T import
+function to cancel pairs of Hadamard teleportations
+after graph composition. This can shorten a wire across a ``TICK`` or an
+MPP boundary without merging the source blocks. The option defaults to
+``False`` and works independently of ``merge_safe_ticks``.
+
+For example, the last teleportation of an X check on the target cancels
+the initial Hadamard of the following CNOT. The cross CZ then touches the
+target node carrying that X check. Each wire pair loses two nodes and two
+CZs.
+
+.. code-block:: python
+
+   from graphqomb.stim_glue import stim_text_to_ir
+
+   text = """MPP X0*X1 Z0*Z1 X2*X3 Z2*Z3
+   TICK
+   CX 0 2 1 3
+   TICK
+   MPP X0*X1 Z0*Z1 X2*X3 Z2*Z3"""
+   ir = stim_text_to_ir(text, optimize_wire_teleportations=True)
+   assert len(ir.mpp_extractions) == 2
+   assert ir.graph.number_of_nodes() == 28
+   assert ir.graph.number_of_edges() == 34
+
+On a wire ``u -> v -> w``, both ``u`` and ``v`` must implement
+:math:`J(0)`, and ``v`` must have exactly two neighbors. The importer
+keeps the coordinate of ``u`` and moves the remaining interactions and
+readout of ``w`` there. It protects existing source records, feedback
+locations and cat rings, updates ``mpp_legs``, and resolves terminal
+records and Z corrections on the shortened graph. Use the returned
+node mappings and build a fresh schedule. The set of physical faults
+can change, so noisy results require a new evaluation.
+
+This optimization relies on the importer's wire construction and record
+mappings. In a general graph, an X correction can represent feedback
+instead of a wire step, so the same local graph structure alone does
+not justify cancelling the measurements.
+
 Initial reset instructions
 --------------------------
 

@@ -228,6 +228,36 @@ def test_injection_ir_accepts_manual_magic_before_probe() -> None:
     assert measured.index(magic) < measured.index(probe)
 
 
+@pytest.mark.parametrize(("mode", "nodes"), [("measurement", 6), ("injection", 10)])
+def test_clifft_wire_optimization_is_opt_in(
+    tmp_path: Path, mode: Literal["measurement", "injection"], nodes: int
+) -> None:
+    text = "RX 0\nT 0\nH 0\nT_DAG 0\nMX 0"
+    path = tmp_path / "circuit.stim"
+    path.write_text(text, encoding="utf-8")
+    assert len(clifft_text_to_ir(text, t_mode=mode).graph.nodes) == nodes
+    ir = clifft_text_to_ir(text, t_mode=mode, optimize_wire_teleportations=True)
+    assert len(ir.graph.nodes) == nodes - 2
+    assert clifft_file_to_ir(path, t_mode=mode, optimize_wire_teleportations=True).graph.edges == ir.graph.edges
+    for result in (
+        clifft_text_to_pattern(text, t_mode=mode, optimize_wire_teleportations=True),
+        clifft_file_to_pattern(path, t_mode=mode, optimize_wire_teleportations=True),
+    ):
+        assert result.pattern.frame.graphstate.edges == ir.graph.edges
+        assert result.record_to_node == ir.record_to_node
+        assert result.preparation_gates == ir.preparation_gates
+
+
+@pytest.mark.parametrize("mode", ["measurement", "injection"])
+def test_optimized_t_wire_preserves_observable(mode: Literal["measurement", "injection"]) -> None:
+    clifft = pytest.importorskip("clifft")
+    text = "RX 0\nT 0\nH 0\nTICK\nH 0\nT_DAG 0\nMX 0\nOBSERVABLE_INCLUDE(0) rec[-1]"
+    result = clifft_text_to_pattern(text, t_mode=mode, optimize_wire_teleportations=True)
+    output = clifft_compile(result.pattern, preparation_gates=result.preparation_gates)
+    sample = clifft.sample(clifft.compile(output, normalize_syndromes=False), shots=512, seed=9)
+    assert not np.asarray(sample.observables)[:, 0].any()
+
+
 def test_clifft_entry_points_accept_cat_ancillas(tmp_path: Path) -> None:
     text = "RX 0\nT 0\nTICK\nMPP Z0*Z1*Z2"
     path = tmp_path / "circuit.stim"
