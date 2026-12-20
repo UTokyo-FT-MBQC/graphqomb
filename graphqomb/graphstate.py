@@ -692,6 +692,20 @@ class GraphState(BaseGraphState):
         self.__meas_bases[node] = meas_basis
         self.__unmeasured_non_outputs.discard(node)
 
+    def clear_meas_basis(self, node: int) -> None:
+        """Remove a node's measurement basis, leaving its registrations intact.
+
+        Parameters
+        ----------
+        node : `int`
+            Node to leave unmeasured. Only output nodes may remain unmeasured
+            in canonical form.
+        """
+        self._ensure_node_exists(node)
+        self.__meas_bases.pop(node, None)
+        if node not in self.__output_node_indices:
+            self.__unmeasured_non_outputs.add(node)
+
     def apply_local_clifford(self, node: int, lc: LocalClifford) -> None:
         """Apply a local clifford to the node.
 
