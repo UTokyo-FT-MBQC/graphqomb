@@ -8,7 +8,7 @@ import re
 import warnings
 from dataclasses import replace
 from graphlib import TopologicalSorter
-from itertools import pairwise
+from itertools import pairwise, starmap
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import patch
 
@@ -2662,6 +2662,120 @@ def _entangle_slices(pattern: Pattern) -> dict[frozenset[int], int]:
         elif isinstance(command, E):
             slices[frozenset(command.nodes)] = time
     return slices
+
+
+def test_mpp_path_assigns_factor_positions_to_an_open_chain_of_ancillas() -> None:
+    text = _LINE_COORDS + "MPP[gq1.path|9=3,0|6=2|7=1] Z2*Z0*Z3*Z1"
+    ir = stim_text_to_ir(text, mpp_ancilla="cat")
+    path = ir.mpp_ancilla_paths[0]
+    a, b, c = path.ancilla_nodes
+    left, right = path.connectors
+    assert path.labels == (9, 6, 7)
+    assert path.leg_indices == ((3, 0), (2,), (1,))
+    assert c == ir.record_to_node[0]
+    assert _leg_qubits(ir, 0) == [2, 0, 3, 1]
+    assert [node for node, _ in ir.mpp_legs[0]] == [a, c, b, a]
+    assert ir.graph.neighbors(left) == {a, b}
+    assert ir.graph.neighbors(right) == {b, c}
+    assert all(starmap(ir.graph.has_edge, ir.mpp_legs[0]))
+    assert ir.mpp_cat_rings == {}
+    assert ir.feedforward.parity_check_group == []
+    for node in (a, left, b, right):
+        basis = ir.graph.meas_bases[node]
+        assert isinstance(basis, AxisMeasBasis)
+        assert (basis.axis, basis.sign) == (Axis.X, Sign.PLUS)
+
+
+def test_mpp_path_separates_ancillas_even_when_their_data_groups_have_the_same_center() -> None:
+    ir = stim_text_to_ir(_LINE_COORDS + "MPP[gq1.path|6=0,3|7=1,2] Z0*Z1*Z2*Z3")
+    path = ir.mpp_ancilla_paths[0]
+    a, b = path.ancilla_nodes
+    (connector,) = path.connectors
+    coords = ir.graph.coordinates
+    assert coords[a][0] < coords[connector][0] < coords[b][0]
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "gq1.path",
+        "gq1.path|",
+        "gq1.path|1=",
+        "gq1.path|a=0,1",
+        "gq1.path|0=0|0=1",
+        "gq1.path|0=-1,0",
+        "gq1.path|2=0",
+        "gq1.path|2=0|3=0",
+        "gq1.path|2=0,2",
+    ],
+)
+def test_mpp_path_requires_unique_labels_and_exact_factor_coverage(tag: str) -> None:
+    with pytest.raises(ValueError, match="MPP path"):
+        stim_text_to_ir(f"MPP[{tag}] X0*X1")
+
+
+def test_mpp_path_checks_every_product_in_the_instruction() -> None:
+    with pytest.raises(ValueError, match="exactly once"):
+        stim_text_to_ir("MPP[gq1.path|6=0|7=1] X0*X1 X1*X2*X3")
+
+
+def test_order_mpp_legs_only_orders_legs_on_the_same_ancilla() -> None:
+    ir = stim_text_to_ir(
+        "MPP[gq1.path|6=2,0|7=3,1] Z0*Z1*Z2*Z3\nMPP[ancilla=single] X2*X0*X1*X3\nMPP[ancilla=cat] Z2*Z0*Z1*Z3"
+    )
+    assert ir.make_scheduler().entangle_dag == {}
+    scheduler = ir.make_scheduler(order_mpp_legs=True)
+    expected = ir.make_scheduler()
+    legs = ir.mpp_legs[0]
+    expected.order_entanglement([[legs[2], legs[0]], [legs[3], legs[1]], ir.mpp_legs[1]])
+    assert scheduler.entangle_dag == expected.entangle_dag
+    assert scheduler.solve_schedule()
+
+
+@pytest.mark.parametrize("config", [None, ScheduleConfig(Strategy.MINIMIZE_TIME, use_greedy=False)])
+def test_mpp_path_orders_each_ancilla_through_pattern_import(tmp_path: Path, config: ScheduleConfig | None) -> None:
+    text = "MPP[gq1.path|6=4,0,2|7=3,1] Z4*Z2*Z0*Z1*Z3"
+    path = tmp_path / "path.stim"
+    path.write_text(text, encoding="utf-8")
+    result = stim_file_to_pattern(path, order_mpp_legs=True, schedule_config=config)
+    assert result.mpp_ancilla_paths == stim_text_to_ir(text).mpp_ancilla_paths
+    slices = _entangle_slices(result.pattern)
+    times = [slices[frozenset(edge)] for edge in result.mpp_legs[0]]
+    assert times[4] < times[0] < times[2]
+    assert times[3] < times[1]
+
+
+@pytest.mark.parametrize("foliation", list(YFoliation))
+def test_mpp_path_preserves_signed_y_and_keeps_both_type_i_legs_together(foliation: YFoliation) -> None:
+    text = "RX 0\nRY 1\nR 2\nMPP[gq1.path|6=2,1|7=0] !X0*Y1*Z2\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]"
+    result = stim_text_to_pattern(text, y_foliation=foliation, order_mpp_legs=True)
+    expected = (3, 1, 2) if foliation is YFoliation.TYPE_I else (2, 1)
+    assert result.mpp_ancilla_paths[0].leg_indices == (expected, (0,))
+    compiled = stim.Circuit(stim_compile(result.pattern))
+    assert compiled.detector_error_model().num_errors == 0
+    detectors, observables = compiled.reference_detector_and_observable_signs()
+    assert detectors.tolist() == observables.tolist() == [True]
+
+
+@pytest.mark.parametrize("products", [("Z0*Z1*Z2*Z3", "X0*X1*X2*X3"), ("X0*Z1*Z2*Z3", "X1*Z0*Z2*Z3")])
+def test_mpp_paths_are_local_to_each_product_across_optimized_rounds(products: tuple[str, ...]) -> None:
+    text = _two_round_mpp_circuit(products).replace("MPP ", "MPP[gq1.path|6=0,2|7=1,3] ")
+    result = stim_text_to_pattern(text, order_mpp_legs=True, optimize_wire_teleportations=True)
+    assert set(result.mpp_ancilla_paths) == {0, 1, 2, 3}
+    nodes: set[int] = set()
+    graph = result.pattern.frame.graphstate
+    for record, path in result.mpp_ancilla_paths.items():
+        a, b = path.ancilla_nodes
+        (connector,) = path.connectors
+        assert b == result.record_to_node[record]
+        assert graph.neighbors(connector) == {a, b}
+        assert all(starmap(graph.has_edge, result.mpp_legs[record]))
+        nodes.update((a, b, connector))
+    assert len(nodes) == 12
+    compiled = stim.Circuit(stim_compile(result.pattern))
+    assert compiled.num_detectors == 2
+    assert compiled.detector_error_model().num_errors == 0
+    assert not compiled.reference_detector_and_observable_signs()[0].any()
 
 
 @pytest.mark.parametrize("y_foliation", [YFoliation.TYPE_I, YFoliation.TYPE_II])

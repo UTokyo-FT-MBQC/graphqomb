@@ -270,6 +270,24 @@ def test_clifft_entry_points_accept_cat_ancillas(tmp_path: Path) -> None:
     assert clifft_file_to_pattern(path, mpp_ancilla="cat").pattern.frame.parity_check_tags == [CAT_FLAG_TAG]
 
 
+def test_clifft_injection_keeps_the_requested_order_within_each_mpp_ancilla(tmp_path: Path) -> None:
+    path = tmp_path / "circuit.stim"
+    path.write_text("RX 0\nT 0\nTICK\nMPP[gq1.path|6=2,0|7=1,3] Z0*Z1*Z2*Z3", encoding="utf-8")
+    result = clifft_file_to_pattern(path, t_mode="injection", order_mpp_legs=True)
+    assert result.preparation_gates
+    assert result.mpp_ancilla_paths[0].labels == (6, 7)
+    edges = [frozenset(leg) for leg in result.mpp_legs[0]]
+    times: dict[frozenset[int], int] = {}
+    time = 0
+    for command in result.pattern.commands:
+        if isinstance(command, TICK):
+            time += 1
+        elif isinstance(command, E):
+            times[frozenset(command.nodes)] = time
+    assert times[edges[2]] < times[edges[0]]
+    assert times[edges[1]] < times[edges[3]]
+
+
 def test_clifft_import_reads_the_mpp_ancilla_tag_and_target_order() -> None:
     text = "RX 0\nT 0\nTICK\nMPP[ancilla=cat] Z2*Z0*Z1\nTICK\nMPP[ancilla=single] X0*X1*X2"
 

@@ -171,6 +171,44 @@ share a Bell pair and measure its X product and its Z product:
 The result measures ``MPP Z0*Z1 X0*X1`` and then applies ``CX rec[-2] 1``.
 The default rule keeps this window, because its probes interact.
 
+For a hexagon, suppose the first probe touches 0, 1, 2 and the second
+touches 3, 4, 5, alternating between probes. Reading probe 7 in Z and
+then probe 6 in X in the following circuit gives two measurement records.
+
+.. code-block:: python
+
+    source = stim.Circuit("""
+        RX 6
+        R 7
+        CX 6 7
+        CX 0 6 3 7
+        CX 1 6 4 7
+        CX 2 6 5 7
+        CX 6 0 7 3
+        CX 6 1 7 4
+        CX 6 2 7 5
+        CX 6 7
+        M 7
+        MX 6
+    """)
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    imported = stim_circuit_to_pattern(result.circuit, order_mpp_legs=True)
+
+Omitting ``TICK`` instructions, the rewritten circuit is
+
+.. code-block:: text
+
+    MPP Z0*Z3*Z1*Z4*Z2*Z5 X0*X3*X1*X4*X2*X5
+    CX rec[-2] 3 rec[-2] 4 rec[-2] 5
+
+The first record is the Z product. Its outcome controls the X correction
+on qubits 3, 4 and 5. The second record is the X product. The importer
+gives each product a separate ancilla by default. The rewriter does not
+infer ancilla groups or recreate the shared Bell pair. To split the Z
+product, label its readout ``M[gq1.path|6=0,2,4|7=1,3,5] 7``. The tag passes
+to that product, assigning qubits 0, 1, 2 to one ancilla and 3, 4, 5 to
+the other. A tag on ``MX 6`` would select a separate path for the X product.
+
 The pass tries the independent-probe rule on the complete readout layer
 first. If it fails, the pass uses ``stim.Circuit.flow_generators`` to analyze
 the joint action on the probes and data:
@@ -212,9 +250,10 @@ where several probes measure one product, the order is that in which the
 data qubits first share a gate with any probe of the window. A factor that
 only a data gate moved onto its qubit follows these in ascending qubit order.
 
-The importer reads the target order as the order of the legs of the product
-in ``StimImportIR.mpp_legs``. It does not schedule them in that order; see
-the importer's section on entanglement order. The rewrite preserves the
+The importer records target order in ``StimImportIR.mpp_legs``. Pass
+``order_mpp_legs=True`` to ``stim_circuit_to_pattern`` or ``ir.make_scheduler()``
+to order data legs on each ancilla. See :doc:`importer` for path tags.
+The rewrite preserves the
 ideal instrument of the window. It does not preserve the way a fault spreads
 in the source extraction circuit, where the probe is a physical qubit.
 

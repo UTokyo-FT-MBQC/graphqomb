@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -66,6 +66,7 @@ CAT_FLAG_TAG = "graphqomb.cat_flag"
 _MIN_CAT_LEGS = 3
 # ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]`` override mpp_ancilla for one instruction.
 _MPP_ANCILLA_TAG_PREFIX = "ancilla="
+_MPP_PATH_TAG = "gq1.path"
 _FEEDBACK_AXES = {
     ("CX", 0): Axis.X,
     ("CY", 0): Axis.Y,
@@ -122,6 +123,24 @@ class MppCatRing:
 
 
 @dataclass(frozen=True)
+class MppAncillaPath:
+    """Open path of ancillas sharing one Pauli product.
+
+    In path order, ``labels[i]`` is the product-local label of
+    ``ancilla_nodes[i]``. That node carries the legs indexed by
+    ``leg_indices[i]`` in the product's ``mpp_legs``, in the requested
+    entanglement order. A Type I Y factor contributes two consecutive indices.
+    Connector i joins ancillas i and i + 1. The last ancilla records the
+    product. An open path has no flag check.
+    """
+
+    labels: tuple[int, ...]
+    ancilla_nodes: tuple[int, ...]
+    connectors: tuple[int, ...]
+    leg_indices: tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True)
 class StimImportResult:
     r"""Result of importing a supported Stim circuit.
 
@@ -166,6 +185,9 @@ class StimImportResult:
         Absolute source measurement record of each Pauli product to its legs,
         as ``(ancilla node, data node)`` edges in the order of the product's
         targets; see `StimImportIR`.
+    mpp_ancilla_paths : `dict`\[`int`, `MppAncillaPath`\]
+        Absolute source record of each path-tagged product to its ancilla
+        labels, graph nodes, connectors and ordered leg indices.
     mpp_cat_rings : `dict`\[`int`, `MppCatRing`\]
         Absolute source measurement record of each Pauli product measured
         through a cat ring to that ring; see `StimImportIR`.
@@ -181,6 +203,7 @@ class StimImportResult:
     preparation_gates: dict[int, str] = field(default_factory=dict)
     mpp_legs: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
     mpp_cat_rings: dict[int, MppCatRing] = field(default_factory=dict)
+    mpp_ancilla_paths: dict[int, MppAncillaPath] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -219,8 +242,11 @@ class StimImportIR:
         wire; a Y factor under Type I foliation has a Z leg followed by an X
         leg. With a single ancilla every leg starts at the record node. With a
         cat ancilla each leg starts at its own cat node, and the last cat node
-        is the record node. The import does not order the legs; pass them to
-        `Scheduler.order_entanglement` as chains before solving the schedule.
+        is the record node. On an open path, each ancilla carries its assigned
+        legs. Use ``make_scheduler(order_mpp_legs=True)`` to order legs per ancilla.
+    mpp_ancilla_paths : `dict`\[`int`, `MppAncillaPath`\]
+        Absolute source record of each path-tagged product to its ancilla
+        labels, graph nodes, connectors and ordered leg indices.
     mpp_cat_rings : `dict`\[`int`, `MppCatRing`\]
         Absolute source measurement record of each Pauli product measured
         through a cat ring to the cat nodes and connectors of that ring. A
@@ -239,9 +265,17 @@ class StimImportIR:
     measurement_order: tuple[tuple[int, int], ...]
     mpp_legs: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
     mpp_cat_rings: dict[int, MppCatRing] = field(default_factory=dict)
+    mpp_ancilla_paths: dict[int, MppAncillaPath] = field(default_factory=dict)
 
-    def make_scheduler(self) -> Scheduler:
+    def make_scheduler(self, *, order_mpp_legs: bool = False) -> Scheduler:
         """Construct an unsolved scheduler including injection measurement order.
+
+        Parameters
+        ----------
+        order_mpp_legs : `bool`, optional
+            Entangle each single ancilla's legs in target order and each path
+            ancilla's legs in its tagged order. No chain crosses ancillas.
+            Full cat nodes each have just one leg. Defaults to False.
 
         Returns
         -------
@@ -252,7 +286,19 @@ class StimImportIR:
         scheduler = Scheduler(self.graph, ff.xflow, ff.zflow, cflow=ff.cflow)
         for earlier, later in self.measurement_order:
             scheduler.dag.setdefault(earlier, set()).add(later)
+        if order_mpp_legs:
+            scheduler.order_entanglement(self._leg_chains())
         return scheduler
+
+    def _leg_chains(self) -> Iterator[tuple[tuple[int, int], ...]]:
+        for record, legs in self.mpp_legs.items():
+            path = self.mpp_ancilla_paths.get(record)
+            if path is not None:
+                for indices in path.leg_indices:
+                    if len(indices) > 1:
+                        yield tuple(legs[i] for i in indices)
+            elif record not in self.mpp_cat_rings and len(legs) > 1:
+                yield legs
 
     def to_pattern(self, scheduler: Scheduler) -> StimImportResult:
         """Lower a scheduled IR, retaining its source mappings and preparation gates.
@@ -299,6 +345,7 @@ def _wrap_pattern(ir: StimImportIR, pattern: Pattern) -> StimImportResult:
         preparation_gates=ir.preparation_gates,
         mpp_legs=ir.mpp_legs,
         mpp_cat_rings=ir.mpp_cat_rings,
+        mpp_ancilla_paths=ir.mpp_ancilla_paths,
     )
 
 
@@ -315,6 +362,7 @@ class _Fragment:
     # Record index of each Pauli product measured through a cat ring -> that ring.
     # The corrected record of each closing connector is a parity check.
     cat_rings: dict[int, MppCatRing] = field(default_factory=dict)
+    ancilla_paths: dict[int, MppAncillaPath] = field(default_factory=dict)
     # Record index of each Pauli product -> its (ancilla node, data node) legs in target order.
     mpp_legs: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
 
@@ -481,8 +529,10 @@ def stim_circuit_to_ir(  # ruff:ignore[too-many-arguments]
         closing connector as a parity check tagged `CAT_FLAG_TAG`, so that a
         single ancilla fault reaches at most one data wire or is flagged.
         The instruction tags ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]``
-        override it for the products of one instruction. Any other tag is
-        ignored; one that starts with ``ancilla=`` also raises a warning.
+        override it for the products of one instruction. A tag such as
+        ``gq1.path|6=0,2|7=1,3`` assigns zero-based factor positions to
+        separate ancillas along an open path without a flag. The same
+        assignment applies independently to each product of the instruction.
         By default ``"single"``.
     merge_safe_ticks : `bool`, optional
         Merge TICK blocks when their removal preserves import semantics.
@@ -515,15 +565,16 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
+    order_mpp_legs: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
     """Import a supported Stim file into a GraphQOMB pattern.
 
-    When merge_safe_ticks is true, TICK boundaries whose removal cannot
-    change the imported semantics are dropped before import; see
-    `stim_circuit_to_pattern`. schedule_config and schedule_timeout
-    select the pattern-level scheduler; see `stim_circuit_to_pattern`.
+    When merge_safe_ticks is true, the importer drops TICK boundaries whose
+    removal preserves import semantics. Use order_mpp_legs to follow each
+    ancilla's data leg order. See `stim_circuit_to_pattern` for scheduling
+    options and MPP path tags.
 
     Returns
     -------
@@ -538,6 +589,7 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
         optimize_wire_teleportations=optimize_wire_teleportations,
+        order_mpp_legs=order_mpp_legs,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
@@ -552,15 +604,16 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
+    order_mpp_legs: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
     """Import supported Stim text into a GraphQOMB pattern.
 
-    When merge_safe_ticks is true, TICK boundaries whose removal cannot
-    change the imported semantics are dropped before import; see
-    `stim_circuit_to_pattern`. schedule_config and schedule_timeout
-    select the pattern-level scheduler; see `stim_circuit_to_pattern`.
+    When merge_safe_ticks is true, the importer drops TICK boundaries whose
+    removal preserves import semantics. Use order_mpp_legs to follow each
+    ancilla's data leg order. See `stim_circuit_to_pattern` for scheduling
+    options and MPP path tags.
 
     Returns
     -------
@@ -575,6 +628,7 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
         optimize_wire_teleportations=optimize_wire_teleportations,
+        order_mpp_legs=order_mpp_legs,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
@@ -589,6 +643,7 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
+    order_mpp_legs: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -693,12 +748,13 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]`` override mpp_ancilla for
     the products of one instruction.
 
-    The result lists the legs of each product in the order of its targets
-    and the ring of each cat ancilla. The schedule of this function leaves
-    the edges of one time slice in no particular order. To choose the order
-    in which edges are entangled, import with `stim_circuit_to_ir`, give the
-    order to `Scheduler.order_entanglement` before solving the schedule, and
-    lower with `StimImportIR.to_pattern`.
+    ``MPP[gq1.path|6=0,2|7=1,3]`` splits a four-factor product between two
+    ancillas on an open path. The result lists all legs in target order.
+    Pass ``order_mpp_legs=True`` to entangle each ancilla's legs in its
+    tagged order, or in target order for a single ancilla. This leaves
+    connector edges, edges on different ancillas and data wires unordered.
+    For custom chains use `StimImportIR.make_scheduler` and
+    `Scheduler.order_entanglement`.
 
     Returns
     -------
@@ -721,19 +777,20 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
             merge_safe_ticks=merge_safe_ticks,
             optimize_wire_teleportations=optimize_wire_teleportations,
         ),
+        order_mpp_legs=order_mpp_legs,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
 
 
 def _schedule_and_lower(
-    ir: StimImportIR, *, schedule_config: ScheduleConfig | None, schedule_timeout: int
+    ir: StimImportIR, *, schedule_config: ScheduleConfig | None, schedule_timeout: int, order_mpp_legs: bool
 ) -> StimImportResult:
-    if schedule_config is None and not ir.measurement_order:
+    if schedule_config is None and not ir.measurement_order and not order_mpp_legs:
         # Keep qompile's default path: normalize and validate flows before solving,
         # without constructing and validating the same scheduling DAG twice.
         return _wrap_pattern(ir, qompile(ir.graph, ir.feedforward))
-    scheduler = ir.make_scheduler()
+    scheduler = ir.make_scheduler(order_mpp_legs=order_mpp_legs)
     if not scheduler.solve_schedule(schedule_config, timeout=schedule_timeout):
         msg = "Scheduling the imported pattern failed with the requested schedule_config."
         raise ValueError(msg)
@@ -806,7 +863,7 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
         parity_check_groups.append({ring.flag_node})
         parity_check_tags.append(CAT_FLAG_TAG)
     xflow, zflow = _flows_with_feedback(fragment, zero_record_indices=idealized.zero_record_indices)
-    _simplify_cat_ring_flow(fragment, xflow, zflow)
+    _simplify_ancilla_flow(fragment, xflow, zflow)
     preparation_gates, cflow = (
         inject_t_measurements(fragment.graph, xflow, zflow) if t_mode == "injection" else ({}, {})
     )
@@ -838,6 +895,7 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
         measurement_order=measurement_order,
         mpp_legs=fragment.mpp_legs,
         mpp_cat_rings=fragment.cat_rings,
+        mpp_ancilla_paths=fragment.ancilla_paths,
     )
 
 
@@ -1994,10 +2052,17 @@ def _mpp_fragment(
 ) -> _Fragment:
     signed_products: list[tuple[PauliSupport, Sign]] = []
     cat_rows: set[int] = set()
+    path_rows: dict[int, dict[int, tuple[int, ...]]] = {}
     for analyzed in block:
         products = mpp_targets_to_signed_products(analyzed.instruction.targets_copy())
-        if _mpp_ancilla_kind(analyzed.instruction.tag, context.mpp_ancilla) == "cat":
-            cat_rows.update(range(len(signed_products), len(signed_products) + len(products)))
+        tag = analyzed.instruction.tag
+        rows = range(len(signed_products), len(signed_products) + len(products))
+        if tag == _MPP_PATH_TAG or tag.startswith(_MPP_PATH_TAG + "|"):
+            groups = _parse_ancilla_path(tag)
+            for row, (support, _) in zip(rows, products, strict=True):
+                path_rows[row] = _path_leg_indices(groups, support, context.y_foliation)
+        elif _mpp_ancilla_kind(tag, context.mpp_ancilla) == "cat":
+            cat_rows.update(rows)
         signed_products.extend(products)
     supports = tuple(support for support, _sign in signed_products)
     # `stim_mpp_extraction_from_records` keeps the product order, so product i
@@ -2026,24 +2091,75 @@ def _mpp_fragment(
         logical_observable_record_indices=context.logical_observable_record_indices,
         detector_tags=[context.detector_tags[detector] for detector in touched_detectors],
     )
-    fragment = _mpp_graph_fragment(
+    return _mpp_graph_fragment(
         extraction,
         record_indices=record_indices,
         negative_rows=negative_rows,
         cat_rows=cat_rows,
+        path_rows=path_rows,
         z_base=z_base,
         io_stim_ids=io_stim_ids,
         stim_to_qubit=stim_to_qubit,
         context=context,
     )
-    return _Fragment(
-        graph=fragment.graph,
-        wire_flow=fragment.wire_flow,
-        record_nodes=fragment.record_nodes,
-        mpp_extractions=(extraction,),
-        cat_rings=fragment.cat_rings,
-        mpp_legs=fragment.mpp_legs,
-    )
+
+
+def _parse_ancilla_path(tag: str) -> dict[int, tuple[int, ...]]:
+    """Parse product-local labels and zero-based positions in path order.
+
+    Returns
+    -------
+    dict
+        Ordered factor positions for each label.
+
+    Raises
+    ------
+    ValueError
+        If the path has missing fields, malformed numbers or repeated labels.
+    """
+    groups: dict[int, tuple[int, ...]] = {}
+    for field_text in tag.split("|")[1:]:
+        label, _, indices = field_text.partition("=")
+        positions = indices.split(",")
+        if not all(part.isascii() and part.isdecimal() for part in (label, *positions)):
+            msg = f"Invalid MPP path group {field_text!r}. Expected a label and factor positions such as '6=0,2'."
+            raise ValueError(msg)
+        if int(label) in groups:
+            msg = f"Repeated MPP path ancilla label {label}."
+            raise ValueError(msg)
+        groups[int(label)] = tuple(map(int, positions))
+    if not groups:
+        msg = "An MPP path requires at least one group, for example 'gq1.path|6=0,2|7=1,3'."
+        raise ValueError(msg)
+    return groups
+
+
+def _path_leg_indices(
+    groups: Mapping[int, tuple[int, ...]], support: PauliSupport, foliation: YFoliation
+) -> dict[int, tuple[int, ...]]:
+    """Translate factor positions into indices in the flattened target-order leg list.
+
+    Returns
+    -------
+    dict
+        Ordered leg indices for each ancilla, keeping both Type I Y legs together.
+
+    Raises
+    ------
+    ValueError
+        If any target is missing, repeated or out of range for this product.
+    """
+    positions = [i for group in groups.values() for i in group]
+    if len(positions) != len(support) or set(positions) != set(range(len(support))):
+        msg = f"MPP path must cover factor positions 0 through {len(support) - 1} exactly once, got {positions}."
+        raise ValueError(msg)
+    by_target: list[range] = []
+    start = 0
+    for _, axis in support:
+        stop = start + (2 if axis == "Y" and foliation is YFoliation.TYPE_I else 1)
+        by_target.append(range(start, stop))
+        start = stop
+    return {label: tuple(i for p in group for i in by_target[p]) for label, group in groups.items()}
 
 
 def _mpp_ancilla_kind(tag: str, default: Literal["single", "cat"]) -> Literal["single", "cat"]:
@@ -2098,6 +2214,7 @@ def _mpp_graph_fragment(  # ruff:ignore[too-many-arguments]
     record_indices: Sequence[int],
     negative_rows: AbstractSet[int],
     cat_rows: AbstractSet[int],
+    path_rows: Mapping[int, dict[int, tuple[int, ...]]],
     z_base: int,
     io_stim_ids: set[int],
     stim_to_qubit: Mapping[int, int],
@@ -2124,32 +2241,55 @@ def _mpp_graph_fragment(  # ruff:ignore[too-many-arguments]
         stim_to_qubit=stim_to_qubit,
         context=context,
     )
-    xflow = _mpp_flow(result)
     if len(record_indices) != len(result.ancilla_nodes):
         msg = "Imported MPP record count does not match the generated ancilla-node count."
         raise ValueError(msg)
-    cat_rings: dict[int, MppCatRing] = {}
-    mpp_legs: dict[int, tuple[tuple[int, int], ...]] = {}
-    legs_by_row = _legs_in_target_order(result, extraction)
-    # `GraphState.coordinates` copies every coordinate. A ring reads only those of its own
-    # ancilla and data nodes, which no other ring moves, so one copy serves the whole block.
-    coordinates = result.graph.coordinates if cat_rows else {}
-    for row in sorted(result.ancilla_nodes):
-        ancilla = result.ancilla_nodes[row]
-        legs = legs_by_row[row]
-        leg_ancillas: Sequence[int] = [ancilla] * len(legs)
-        if row in cat_rows and len(legs) >= _MIN_CAT_LEGS:
-            ring = _split_ancilla_into_cat(result.graph, ancilla, legs, xflow, coordinates)
-            cat_rings[record_indices[row]] = ring
-            leg_ancillas = ring.cat_nodes
-        mpp_legs[record_indices[row]] = tuple(zip(leg_ancillas, legs, strict=True))
-    return _Fragment(
+    fragment = _Fragment(
         graph=result.graph,
-        wire_flow=Feedforward(xflow),
+        wire_flow=Feedforward(_mpp_flow(result)),
         record_nodes={record_indices[row]: node for row, node in result.ancilla_nodes.items()},
-        cat_rings=cat_rings,
-        mpp_legs=mpp_legs,
+        mpp_extractions=(extraction,),
     )
+    _assign_mpp_legs(fragment, record_indices, _legs_in_target_order(result, extraction), cat_rows, path_rows)
+    return fragment
+
+
+def _assign_mpp_legs(
+    fragment: _Fragment,
+    record_indices: Sequence[int],
+    legs_by_row: Mapping[int, list[int]],
+    cat_rows: AbstractSet[int],
+    path_rows: Mapping[int, dict[int, tuple[int, ...]]],
+) -> None:
+    """Split product ancillas in place and index their legs by original target order."""
+    # Each split moves only its own ancilla. Take a single coordinate snapshot for the block.
+    coordinates = fragment.graph.coordinates if cat_rows or path_rows else {}
+    for row, record in enumerate(record_indices):
+        ancilla = fragment.record_nodes[record]
+        legs = legs_by_row[row]
+        leg_ancillas = [ancilla] * len(legs)
+        if row in path_rows:
+            groups = path_rows[row]
+            indices = tuple(groups.values())
+            nodes, connectors = _split_product_ancilla(
+                fragment.graph,
+                ancilla,
+                [[legs[i] for i in group] for group in indices],
+                fragment.wire_flow.xflow,
+                coordinates,
+                close=False,
+            )
+            fragment.ancilla_paths[record] = MppAncillaPath(tuple(groups), nodes, connectors, indices)
+            for node, group in zip(nodes, indices, strict=True):
+                for i in group:
+                    leg_ancillas[i] = node
+        elif row in cat_rows and len(legs) >= _MIN_CAT_LEGS:
+            nodes, connectors = _split_product_ancilla(
+                fragment.graph, ancilla, [[leg] for leg in legs], fragment.wire_flow.xflow, coordinates, close=True
+            )
+            fragment.cat_rings[record] = MppCatRing(nodes, connectors)
+            leg_ancillas = list(nodes)
+        fragment.mpp_legs[record] = tuple(zip(leg_ancillas, legs, strict=True))
 
 
 def _legs_in_target_order(
@@ -2180,81 +2320,74 @@ def _legs_in_target_order(
     return legs_by_row
 
 
-def _split_ancilla_into_cat(
+def _between(
+    start: tuple[float, ...] | None, end: tuple[float, ...] | None, fraction: float
+) -> tuple[float, ...] | None:
+    if start is None or end is None or len(start) != len(end):
+        return None
+    return tuple(s + fraction * (e - s) for s, e in zip(start, end, strict=True))
+
+
+def _split_product_ancilla(  # ruff:ignore[too-many-arguments]
     graph: GraphState,
     ancilla: int,
-    legs: Sequence[int],
+    groups: Sequence[Sequence[int]],
     xflow: dict[int, set[int]],
     coordinates: Mapping[int, tuple[float, ...]],
-) -> MppCatRing:
-    r"""Replace a product ancilla by a ring of cat nodes, one per data leg.
+    *,
+    close: bool,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Teleport a product ancilla along a path, optionally closing a full cat ring.
 
-    legs lists the data nodes joined to the ancilla in the order of the
-    product's targets. The ancilla becomes a teleportation wire
-    :math:`a_1 - c_1 - a_2 - \cdots - a_w` of X-measured nodes. Cat node
-    :math:`a_i` keeps leg i, connector :math:`c_i` joins :math:`a_i` to
-    :math:`a_{i+1}`, and the original ancilla is the last cat node
-    :math:`a_w`, so its basis, its edges to other ancillas, and its record
-    node are unchanged. The wire flow :math:`a_i \to c_i \to a_{i+1}` makes
-    the corrected record of :math:`a_w` the parity of all cat outcomes. A
-    closing connector :math:`c_w` between :math:`a_w` and :math:`a_1` has a
-    deterministic corrected record, which flags a single fault on the wire.
-    A fault on a cat node then reaches at most one data leg.
-    `_simplify_cat_ring_flow` later removes the corrections of the wire flow
-    that change no outcome.
-
-    coordinates holds the coordinates of the ancilla and of its data nodes
-    before the split. Every cat node, the original ancilla included, is
-    placed halfway between the coordinate of the ancilla and its data node.
-    Connector :math:`c_i` is placed a third of the way from :math:`a_i` to
-    the next cat node, so two connectors that cross the ring do not share a
-    coordinate. Nodes without the coordinates this needs get none, and the
-    ancilla then keeps its own.
+    Each new X-measured ancilla carries one group of data legs. Connector i
+    joins ancillas i and i+1, giving two Hadamard steps between groups. The
+    original ancilla stays last, retaining its measurement basis, edges to
+    other products and corrected record. Only the full cat construction adds
+    a closing flag connector outside the wire flow.
 
     Returns
     -------
-    `MppCatRing`
-        The cat node of each leg and the connectors, the last of which closes the ring.
+    tuple
+        Ancilla nodes in path order and their connectors.
     """
+    if len(groups) == 1:
+        return (ancilla,), ()
     x_basis = AxisMeasBasis(Axis.X, Sign.PLUS)
 
-    def between(
-        start: tuple[float, ...] | None, end: tuple[float, ...] | None, fraction: float
-    ) -> tuple[float, ...] | None:
-        if start is None or end is None or len(start) != len(end):
-            return None
-        return tuple(s + fraction * (e - s) for s, e in zip(start, end, strict=True))
-
-    positions = [between(coordinates.get(ancilla), coordinates.get(leg), 0.5) for leg in legs]
-    cat_nodes: list[int] = []
-    for leg, coordinate in zip(legs[:-1], positions, strict=False):
-        cat_node = graph.add_node(coordinate=coordinate)
-        graph.assign_meas_basis(cat_node, x_basis)
-        graph.remove_edge(ancilla, leg)
-        graph.add_edge(cat_node, leg)
-        cat_nodes.append(cat_node)
-    cat_nodes.append(ancilla)
+    # Symmetric groups can have identical centroids. Anchor each group
+    # to its first data leg, as for a one-leg node of a full cat ring.
+    origin = coordinates.get(ancilla)
+    positions = [_between(origin, coordinates.get(group[0]), 0.5) for group in groups]
+    nodes: list[int] = []
+    for index, group in enumerate(groups[:-1]):
+        node = graph.add_node(coordinate=positions[index])
+        graph.assign_meas_basis(node, x_basis)
+        for leg in group:
+            graph.remove_edge(ancilla, leg)
+            graph.add_edge(node, leg)
+        nodes.append(node)
+    nodes.append(ancilla)
     if positions[-1] is not None:
         graph.set_coordinate(ancilla, positions[-1])
     connectors: list[int] = []
-    for position, left in enumerate(cat_nodes):
-        following = (position + 1) % len(cat_nodes)
-        right = cat_nodes[following]
-        connector = graph.add_node(coordinate=between(positions[position], positions[following], 1 / 3))
+    for index, left in enumerate(nodes if close else nodes[:-1]):
+        following = (index + 1) % len(nodes)
+        right = nodes[following]
+        connector = graph.add_node(coordinate=_between(positions[index], positions[following], 1 / 3))
         graph.assign_meas_basis(connector, x_basis)
         graph.add_edge(connector, left)
         graph.add_edge(connector, right)
         connectors.append(connector)
-    for position, cat_node in enumerate(cat_nodes[:-1]):
-        xflow[cat_node] = {connectors[position]}
-        xflow[connectors[position]] = {cat_nodes[position + 1]}
-    return MppCatRing(cat_nodes=tuple(cat_nodes), connectors=tuple(connectors))
+        if following:
+            xflow[left] = {connector}
+            xflow[connector] = {right}
+    return tuple(nodes), tuple(connectors)
 
 
-def _simplify_cat_ring_flow(fragment: _Fragment, xflow: dict[int, set[int]], zflow: dict[int, set[int]]) -> None:
-    r"""Remove the corrections of the cat-ring wire flows that change no outcome.
+def _simplify_ancilla_flow(fragment: _Fragment, xflow: dict[int, set[int]], zflow: dict[int, set[int]]) -> None:
+    r"""Remove redundant corrections on open ancilla paths and full cat rings.
 
-    The wire flow corrects X on X-measured ring nodes. Such a correction does
+    The wire flow corrects X on X-measured ancillas and connectors. Such a correction does
     nothing, but counted as a dependency it orders a cat node before the data
     node of the next leg. For an X-leg cat node followed by a Z leg this
     closes a cycle with the data wires, as for the products ``X0*Z1*Z2`` and
@@ -2267,6 +2400,9 @@ def _simplify_cat_ring_flow(fragment: _Fragment, xflow: dict[int, set[int]], zfl
     the data wires and of the measurement records is left as it is.
     """
     sources = {node for ring in fragment.cat_rings.values() for node in (*ring.cat_nodes[:-1], *ring.connectors[:-1])}
+    for path in fragment.ancilla_paths.values():
+        sources.update(path.ancilla_nodes[:-1])
+        sources.update(path.connectors)
     if not sources:
         return
     simplified_x, simplified_z = pauli_simplification(
@@ -2335,6 +2471,7 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
     feedback_targets = list(first.feedback_targets)
     mpp_extractions = list(first.mpp_extractions)
     cat_rings = dict(first.cat_rings)
+    ancilla_paths = dict(first.ancilla_paths)
     mpp_legs = dict(first.mpp_legs)
 
     for fragment in fragments[1:]:
@@ -2343,6 +2480,12 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
             cat_rings[record_index] = MppCatRing(
                 cat_nodes=tuple(node_map2[node] for node in ring.cat_nodes),
                 connectors=tuple(node_map2[node] for node in ring.connectors),
+            )
+        for record_index, path in fragment.ancilla_paths.items():
+            ancilla_paths[record_index] = replace(
+                path,
+                ancilla_nodes=tuple(node_map2[node] for node in path.ancilla_nodes),
+                connectors=tuple(node_map2[node] for node in path.connectors),
             )
         for record_index, legs in fragment.mpp_legs.items():
             mpp_legs[record_index] = tuple((node_map2[ancilla], node_map2[data]) for ancilla, data in legs)
@@ -2360,6 +2503,7 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
         mpp_extractions=tuple(mpp_extractions),
         continuation_zflow=zflow,
         cat_rings=cat_rings,
+        ancilla_paths=ancilla_paths,
         mpp_legs=mpp_legs,
     )
 
@@ -2384,11 +2528,16 @@ def _optimize_wire_teleportations(fragment: _Fragment) -> None:
     for feedback in fragment.feedback_targets:
         protected.add(feedback.node)
         protected.update(feedback.past_neighbors)
-    # The ring itself is also a chain of X measurements. Its length and
-    # individual contacts are part of the fault-detection gadget.
+    # Keep X-measured ancilla chains and their data contacts intact so
+    # optimization preserves the requested layout and any closing flag.
     for record, ring in fragment.cat_rings.items():
         protected.update(ring.cat_nodes)
         protected.update(ring.connectors)
+        protected.update(data for _, data in fragment.mpp_legs[record])
+
+    for record, path in fragment.ancilla_paths.items():
+        protected.update(path.ancilla_nodes)
+        protected.update(path.connectors)
         protected.update(data for _, data in fragment.mpp_legs[record])
 
     merged = _cancel_hadamard_pairs(fragment.graph, fragment.wire_flow, protected_nodes=protected)
@@ -2512,16 +2661,7 @@ def _apply_single_measurements(
         fragment.graph.assign_meas_basis(node, AxisMeasBasis(measurement.axis, measurement.sign))
         record_nodes[measurement.record_index] = node
 
-    return _Fragment(
-        graph=fragment.graph,
-        wire_flow=fragment.wire_flow,
-        record_nodes=record_nodes,
-        feedback_targets=fragment.feedback_targets,
-        mpp_extractions=fragment.mpp_extractions,
-        continuation_zflow=fragment.continuation_zflow,
-        cat_rings=fragment.cat_rings,
-        mpp_legs=fragment.mpp_legs,
-    )
+    return replace(fragment, record_nodes=record_nodes)
 
 
 def _flows_with_feedback(

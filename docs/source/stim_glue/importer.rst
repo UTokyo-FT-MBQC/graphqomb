@@ -120,8 +120,8 @@ On a wire ``u -> v -> w``, both ``u`` and ``v`` must implement
 :math:`J(0)`, and ``v`` must have exactly two neighbors. The importer
 keeps the coordinate of ``u`` and moves the remaining interactions and
 readout of ``w`` there. It protects existing source records, feedback
-locations and cat rings, updates ``mpp_legs``, and resolves terminal
-records and Z corrections on the shortened graph. Use the returned
+locations, open ancilla paths and cat rings. It updates ``mpp_legs`` and
+resolves terminal records and Z corrections on the shortened graph. Use the returned
 node mappings and build a fresh schedule. The set of physical faults
 can change, so noisy results require a new evaluation.
 
@@ -275,15 +275,16 @@ order of the same two stabilizers, the graph-state builder adds the required CZ
 edge between their ancillas. This rule is applied automatically for both Type
 I and Type II circuit foliation.
 
-Only data-wire nodes contribute to the graph-generated X-correction flow; MPP
-ancilla nodes do not produce those corrections. After composing all graph
+The graph-generated X-correction flow follows the data wires and, for an
+ancilla path or cat ring, the wire through its ancillas and connectors.
+The final product node has no wire successor. After composing all graph
 fragments, the importer first derives the Z-correction flow from the odd
 neighborhood of this graph-generated X flow. It then XORs Stim's explicit
 classical X/Y/Z feedback into the two correction maps, including the
 deferred-X compensation described above; a feedback entry never adopts the
 full odd-neighbor rule, only the neighbors entangled after its position.
-Both completed maps are passed directly to ``qompile()`` without Pauli
-simplification or an importer-specific fallback. Non-commuting measurements
+The importer simplifies redundant Pauli corrections from the internal
+ancilla wire before scheduling. Non-commuting measurements
 must be separated by ``TICK`` in the source circuit. Each unit has a distinct
 unmeasured output layer, which is composed with the next unitary or measurement
 fragment by qubit index. Pass
@@ -332,11 +333,9 @@ and overrides ``mpp_ancilla``:
    MPP X0*X1*X2*X3
 
 The first instruction uses a ring, the second a single ancilla, and the third
-follows ``mpp_ancilla``. Only these two whole tags select an ancilla. Any
-other tag is ignored, and one that starts with ``ancilla=`` also raises a
-warning. A product is measured
-through a full ring or through one ancilla; a ring with fewer cat nodes than
-legs is not supported.
+follows ``mpp_ancilla``. The ``gq1.path`` tag described below selects an open
+path. Unrecognized tags leave the default unchanged. An unknown
+``ancilla=`` value also raises a warning.
 
 The original ancilla becomes the last cat node. Its measurement basis, its
 edges to other ancillas, and its entry in ``record_to_node`` are unchanged,
@@ -386,6 +385,50 @@ order of its CZ gates, which the schedule decides.
 :doc:`/gallery/ftqc/color_code_cat_ancilla` computes the fault distance of a
 color-code memory experiment for both ancilla kinds and several CZ orders.
 
+Several ancillas for one product
+--------------------------------
+
+Use an open path to divide the factors of one product among several
+ancillas. In this example the first ancilla touches data qubits 0, 1, 2
+in order and the second touches 3, 4, 5 in order.
+
+.. code-block:: python
+
+   from graphqomb.stim_glue import stim_text_to_pattern
+
+   result = stim_text_to_pattern(
+       "MPP[gq1.path|6=0,2,4|7=1,3,5] Z0*Z3*Z1*Z4*Z2*Z5",
+       order_mpp_legs=True,
+   )
+   path = result.mpp_ancilla_paths[0]
+   assert path.labels == (6, 7)
+   assert path.leg_indices == ((0, 2, 4), (1, 3, 5))
+   assert path.ancilla_nodes[-1] == result.record_to_node[0]
+
+Each group gives a product-local integer label and a list of **zero-based
+factor positions**. For example, position 2 selects ``Z1`` here. The groups
+are in path order. Labels must be distinct nonnegative integers, each list
+must be nonempty and the lists must cover every factor exactly once. A
+Type I Y factor assigns both legs to the same ancilla, Z then X.
+
+The tag overrides ``mpp_ancilla``. Each product in the instruction gets its
+own copy of the path, even when labels coincide. Use separate instructions
+for different layouts. The labels can match the original probe numbers
+without allocating those Stim qubits. The importer records the mapping in
+:class:`~graphqomb.stim_glue.importer.MppAncillaPath` on the IR and result.
+
+For :math:`k` groups, the graph has :math:`k` ancillas with data legs and
+:math:`k-1` X-measured connectors between consecutive ancillas. The last
+ancilla keeps the product's measurement basis, edges to other products
+and corrected record. All the other ancillas are measured in X. The path
+has no closing connector or flag check. A fault can reach several data
+wires. Use the full cat ring when its flag is required.
+
+With qubit coordinates and more than one group, the importer places each
+ancilla halfway from the original product node to the data node of the
+group's first leg. Each connector lies a third of the way from one
+ancilla to the next.
+
 Entanglement order
 ------------------
 
@@ -399,11 +442,21 @@ schedule. The IR lists the edges that measure each product:
   A Y factor under Type I foliation contributes its Z leg and then its X leg.
 - ``ir.mpp_cat_rings`` gives the cat nodes, the connectors, and the ring edges
   of each product measured through a ring.
+- ``ir.mpp_ancilla_paths`` gives the ancilla nodes, their labels, connectors
+  and ordered indices into ``ir.mpp_legs[record]`` for each tagged path.
 
 The edges of one time slice are in no particular order, so two edges are
 ordered only when they are in different time slices. The default schedule
 entangles an edge as soon as both of its nodes are prepared, which usually
 puts all legs of a single ancilla in one time slice.
+
+Pass ``order_mpp_legs=True`` to a Stim or Clifford+T ``*_to_pattern`` function
+or to ``ir.make_scheduler()`` to order the legs of each ancilla in strictly
+increasing time slices. A single ancilla follows the MPP targets and a
+path follows the positions listed for each label. Each full cat node has
+only one leg. This option adds no constraints between ancillas, on connector
+edges or on the order in which different checks touch a data wire. It
+does not reproduce absolute Stim ``TICK`` times.
 
 :meth:`~graphqomb.scheduler.core.Scheduler.order_entanglement` gives the
 scheduler an order to follow. It takes chains of edges, and the edges of each
@@ -491,9 +544,8 @@ does not list is entangled as soon as both of its nodes are prepared and the
 edges ordered before it are entangled. ``StimImportIR.to_pattern`` rejects a
 schedule whose entanglement times do not follow the order.
 
-The ``*_to_pattern`` entry points use the default schedule and do not order
-edges. ``result.mpp_legs`` and ``result.mpp_cat_rings`` hold the same values
-as the IR.
+By default ``order_mpp_legs=False``. The result keeps the IR's
+``mpp_legs``, ``mpp_ancilla_paths`` and ``mpp_cat_rings`` under either setting.
 
 Noise policy
 ------------
