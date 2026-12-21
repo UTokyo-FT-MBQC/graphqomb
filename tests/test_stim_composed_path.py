@@ -48,7 +48,7 @@ def _annotation_moments(circuit: stim.Circuit) -> list[int]:
         ),
         ("RX 1\nCZ 1 0\nS 1\nMX 1\nMX 0\nOBSERVABLE_INCLUDE(0) rec[-1] rec[-2]", 0),
         ("R 1\nCX 0 1\nM 1\nH 0\nR 1\nCX 0 1\nM 1\nDETECTOR rec[-1] rec[-2]", 2),
-        ("R 0 1\nCX 0 1\nMR 1\nCX 0 1\nMR 1\nDETECTOR rec[-1] rec[-2]", 0),
+        ("R 0 1\nCX 0 1\nMR 1\nCX 0 1\nMR 1\nDETECTOR rec[-1] rec[-2]", 2),
         ("MPP !Y0*Y1\nTICK\nMPP Y0*Y1\nOBSERVABLE_INCLUDE(0) rec[-1] rec[-2]", 0),
     ],
 )
