@@ -1,4 +1,4 @@
-"""Import Clifford+T circuit text into unscheduled IRs or measurement patterns.
+"""Import Clifford+T circuits with record-controlled single-qubit Cliffords.
 
 This module provides:
 
@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Literal
 
 from graphqomb.circuit import CircuitScheduleStrategy, _validate_schedule_strategy
 from graphqomb.qeccode import YFoliation
-from graphqomb.stim_glue._t_gates import parse_t_circuit
+from graphqomb.stim_glue._clifford_feedback import (
+    LocalFeedbackRequiredError,
+    lower_local_feedback,
+    parse_clifft_circuit,
+)
 from graphqomb.stim_glue.importer import StimImportIR, StimImportResult, _import_circuit_ir, _schedule_and_lower
 
 if TYPE_CHECKING:
@@ -30,16 +34,20 @@ def clifft_text_to_ir(  # ruff:ignore[too-many-arguments]
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
-    r"""Import Stim text extended with T and T_DAG without scheduling or lowering.
+    r"""Import Clifft text into a resource graph and feedforward before scheduling.
 
-    Write each T instruction on its own line, including inside REPEAT blocks.
-    Source noise is removed. The other options are those of
-    `stim_circuit_to_ir`.
+    Write each T or record-controlled Clifford instruction on its own line,
+    including inside REPEAT blocks. Corrections that can be deferred to a
+    measurement or output use the frame. Other corrections are decomposed
+    locally using Pauli feedback and additional Clifford+T gates, with T
+    resources determined by t_mode. Source noise is removed. The other
+    options are those of `stim_circuit_to_ir`.
 
     Parameters
     ----------
     text : `str`
-        The supported Stim subset extended with T and T_DAG.
+        The supported Stim subset, T, T_DAG, and single-qubit Clifford
+        feedback such as ``CS rec[-1] 2``, ``CS_DAG rec[-1] 2`` or ``CH rec[-1] 2``.
     t_mode : {"measurement", "injection"}, optional
         ``"measurement"`` lowers T to an XY measurement at -pi/4.
         ``"injection"`` consumes a scheduled T|+> resource through a ZZ probe
@@ -67,17 +75,22 @@ def clifft_text_to_ir(  # ruff:ignore[too-many-arguments]
         msg = f"Unknown T lowering mode: {t_mode!r}."
         raise ValueError(msg)
     # Stim handles the grammar, target validation, repeats and rec offsets.
-    # Tagged I instructions only transport T to the graph-building boundary;
-    # they are explicitly protected from the Clifford optimizer there.
-    return _import_circuit_ir(
-        parse_t_circuit(text),
-        t_mode=t_mode,
-        coord_dims=coord_dims,
-        y_foliation=y_foliation,
-        mpp_ancilla=mpp_ancilla,
-        merge_safe_ticks=merge_safe_ticks,
-        optimize_wire_teleportations=optimize_wire_teleportations,
-    )
+    circuit = parse_clifft_circuit(text)
+    while True:
+        try:
+            return _import_circuit_ir(
+                circuit,
+                t_mode=t_mode,
+                coord_dims=coord_dims,
+                y_foliation=y_foliation,
+                mpp_ancilla=mpp_ancilla,
+                merge_safe_ticks=merge_safe_ticks,
+                optimize_wire_teleportations=optimize_wire_teleportations,
+            )
+        except LocalFeedbackRequiredError as exc:
+            # Each retry eliminates at least one tagged instruction. New wire
+            # byproducts can affect whether a later correction is deferrable.
+            circuit = lower_local_feedback(circuit, exc.tags)
 
 
 def clifft_file_to_ir(  # ruff:ignore[too-many-arguments]
@@ -90,7 +103,7 @@ def clifft_file_to_ir(  # ruff:ignore[too-many-arguments]
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
-    """Import a Stim+T file without scheduling; see `clifft_text_to_ir`.
+    """Import a Clifft file without scheduling as in `clifft_text_to_ir`.
 
     Returns
     -------
@@ -121,7 +134,7 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
-    r"""Import Stim text extended with T and T_DAG into a GraphQOMB pattern.
+    r"""Import Clifft text into a GraphQOMB pattern.
 
     Import options are those of `clifft_text_to_ir`. schedule_config and
     schedule_timeout select the pattern-level scheduler as in
@@ -131,7 +144,8 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
     Parameters
     ----------
     text : `str`
-        The supported Stim subset extended with T and T_DAG, each on its own line.
+        The supported Stim subset, T, T_DAG, and record-controlled
+        single-qubit Cliffords as in `clifft_text_to_ir`.
     t_mode : {"measurement", "injection"}, optional
         ``"measurement"`` lowers T to an XY measurement at -pi/4.
         ``"injection"`` consumes a scheduled T|+> resource through a ZZ probe
@@ -182,7 +196,7 @@ def clifft_file_to_pattern(  # ruff:ignore[too-many-arguments]
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
-    """Import a Stim file extended with T and T_DAG; see `clifft_text_to_pattern`.
+    """Import a Clifft file as in `clifft_text_to_pattern`.
 
     Returns
     -------

@@ -21,6 +21,7 @@ import typing_extensions
 from graphqomb import clifford_algebra
 from graphqomb.common import Axis, AxisMeasBasis, MeasBasis, Plane, Sign, determine_pauli_axis, is_close_angle
 from graphqomb.pauli_frame import CliffordFrame
+from graphqomb.stim_glue._clifford_feedback import COSET_GATES
 from graphqomb.stim_glue.compiler import _StimCompiler
 
 if TYPE_CHECKING:
@@ -64,15 +65,6 @@ _PARAMETRIZED_GATES = frozenset({"R_X", "R_Y", "R_Z", "U3"})
 _GATE_PATTERN = re.compile(r"([A-Z][A-Z0-9_]*)(?:\(([^()]*)\))?")
 _HEAD_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
 _RECORD_INSTRUCTIONS = frozenset({"DETECTOR", "OBSERVABLE_INCLUDE", "REPEAT"})
-# Stim gates for each transversal coset, in application order.
-_COSET_GATES: dict[C1Element, tuple[str, ...]] = {
-    clifford_algebra.IDENTITY: (),
-    clifford_algebra.S: ("S",),
-    clifford_algebra.H: ("H",),
-    clifford_algebra.SH: ("H", "S"),
-    clifford_algebra.HS: ("S", "H"),
-    clifford_algebra.HSH: ("H", "S", "H"),
-}
 _S_DAG = clifford_algebra.inverse(clifford_algebra.S)
 
 
@@ -90,7 +82,7 @@ def _clifford(element: C1Element, target: int, *, record: str | None = None) -> 
     else:
         coset, x_pauli, z_pauli = clifford_algebra.decompose(element)
         # element = coset * X^x * Z^z: Z acts first and the coset last.
-        gates = (*(("Z",) if z_pauli else ()), *(("X",) if x_pauli else ()), *_COSET_GATES[coset])
+        gates = (*(("Z",) if z_pauli else ()), *(("X",) if x_pauli else ()), *COSET_GATES[coset])
     if record is None:
         return tuple(f"{gate} {target}" for gate in gates)
     return tuple(f"C{gate} {record} {target}" for gate in gates)

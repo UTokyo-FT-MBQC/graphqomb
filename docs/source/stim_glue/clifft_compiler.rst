@@ -17,8 +17,9 @@ enable non-Pauli feedback, then sample with ``clifft.sample``.
 Clifford+T import
 -----------------
 
-The :mod:`graphqomb.stim_glue.clifft_importer` frontend accepts the existing
-Stim-import subset extended by ``T`` and ``T_DAG``. It offers two lowerings:
+The :mod:`graphqomb.stim_glue.clifft_importer` frontend extends the
+Stim-import subset with ``T``, ``T_DAG`` and record-controlled single-qubit
+Cliffords. It offers two ways to implement T gates.
 
 * ``t_mode="measurement"`` uses XY-plane measurements at
   :math:`\pm\pi/4`, whose observables :math:`(X\pm Y)/\sqrt{2}` are Hermitian
@@ -50,7 +51,7 @@ cancel a following H while retaining the non-Pauli rotation. This option
 defaults to ``False`` and is independent of ``merge_safe_ticks``. Rebuild
 the schedule and re-evaluate noise on the shortened graph.
 
-Write each T instruction on its own line, including inside REPEAT blocks.
+Write each T or feedback instruction on its own line, including inside REPEAT blocks.
 Other Clifft extensions, such as arbitrary rotations, are not imported.
 Source noise is removed by import. MBQC noise must be supplied separately
 through ``noise_models``. T-basis readout rotations and record-controlled
@@ -70,6 +71,51 @@ omitted. Detector ``i`` corresponds to
 ``pattern.frame.parity_check_tags[i]``; for example, build a Clifft
 post-selection mask with
 ``[int(tag == FLAG_DETECTOR_TAG) for tag in pattern.frame.parity_check_tags]``.
+
+Importing Clifford feedforward
+------------------------------
+
+Prefix the canonical Stim name of a single-qubit Clifford with ``C`` and
+give one or more record-qubit pairs. With ``rec[-1]``, the gate acts when
+the most recent measurement reports 1. Use ``!rec[-1]`` to act when it
+reports 0. In this example, the first measurement selects either S or its
+inverse on qubit 1 and controls H on qubit 2.
+
+.. code-block:: text
+
+   RX 0 1 2
+   M 0
+   CS rec[-1] 1
+   CS_DAG !rec[-1] 1
+   CH rec[-1] 2
+   MY 1
+   M 2
+
+When a correction can be deferred to a measurement or output, the importer
+combines gates with the same control and target in circuit order. Pauli
+factors go into ``xflow`` and ``zflow``, and the remaining Clifford goes into
+``cflow``. For example, a conditional S can pass through a later CZ.
+
+If corrections from two different records do not commute, the frame must
+process their sources in gate order. The importer can enforce this order
+when the second source has a fixed Pauli measurement P. Applying P to that
+source conditioned on the first record adds a dependency and changes only
+the phase of the measured branch. For instance, the exported circuit may
+contain a conditional X immediately before an X measurement.
+
+Some gates cannot be deferred, such as a conditional H before a CZ on its
+target. The same applies when the required order is cyclic or a correction
+conflicts with a wire byproduct. The importer then decomposes the affected
+gate at its original position using Pauli feedback and Clifford+T gates.
+This needs no extra control qubit, but can add non-Pauli measurements or
+magic states according to ``t_mode``. The importer does not accept
+quantum-controlled S or H, or record-controlled multi-qubit operations.
+
+Reimporting an exported circuit constructs a new schedule. Even if the T
+count stays the same, scheduling many magic states at once can increase
+Clifft's peak active width. To limit concurrent preparations, pass
+``schedule_config=ScheduleConfig(Strategy.MINIMIZE_SPACE)`` to the pattern
+importer. Both names are available from ``graphqomb.scheduler``.
 
 Online decoding of Clifford feedforward
 ---------------------------------------
