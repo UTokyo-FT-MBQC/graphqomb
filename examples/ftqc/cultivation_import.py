@@ -75,10 +75,15 @@ def sample(text: str, *, noiseless: bool = False) -> tuple[NDArray[np.float64], 
     `tuple`\[`numpy.ndarray`, `int`, `int`\]
         Marginal frequencies, accepted shots, and observable flips among them.
     """
-    passes = clifft.default_hir_pass_manager()
     if noiseless:
+        # Clifft 0.15 applies distribution-changing passes to the traced source.
+        hir = clifft.trace(clifft.parse(text))
+        passes = clifft.default_hir_pass_manager()
         passes.add(clifft.RemoveNoisePass())
-    program = clifft.compile(text, normalize_syndromes=False, hir_passes=passes)
+        passes.run(hir)
+        program = clifft.lower(hir)
+    else:
+        program = clifft.compile(text, normalize_syndromes=False, runtime_frame="auto")
     result = clifft.sample(program, shots=SHOTS, seed=SEED)
     detectors = np.asarray(result.detectors, dtype=bool)
     observables = np.asarray(result.observables, dtype=bool)

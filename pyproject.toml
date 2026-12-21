@@ -74,7 +74,7 @@ stim = [
     "stim>=1.16",
 ]
 clifft = [
-    "clifft>=0.12; python_version >= '3.12'",
+    "clifft>=0.15; python_version >= '3.12'",
     "stim>=1.16",
 ]
 

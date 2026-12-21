@@ -18,7 +18,7 @@ from graphqomb.graphstate import GraphState
 from graphqomb.noise_model import DepolarizingNoiseModel
 from graphqomb.qompiler import qompile
 from graphqomb.scheduler import Scheduler
-from graphqomb.stim_glue.clifft_compiler import _clifford, _controlled_clifford, clifft_compile
+from graphqomb.stim_glue.clifft_compiler import _clifford, clifft_compile
 from graphqomb.stim_glue.compiler import stim_compile
 
 if TYPE_CHECKING:
@@ -32,58 +32,30 @@ _ALL_CLIFFORDS = tuple(
     for x_axis, z_axis in itertools.permutations((Axis.X, Axis.Y, Axis.Z), 2)
     for x_sign, z_sign in itertools.product((1, -1), repeat=2)
 )
-_SQRT_X = np.asarray([[1 + 1j, 1 - 1j], [1 - 1j, 1 + 1j]], dtype=np.complex128) / 2
 _ONE_QUBIT: dict[str, NDArray[np.complex128]] = {
-    "T": np.diag([1.0, np.exp(1j * math.pi / 4)]).astype(np.complex128),
-    "T_DAG": np.diag([1.0, np.exp(-1j * math.pi / 4)]).astype(np.complex128),
     "H": np.asarray([[1, 1], [1, -1]], dtype=np.complex128) / math.sqrt(2),
     "S": np.diag([1, 1j]).astype(np.complex128),
+    "S_DAG": np.diag([1, -1j]).astype(np.complex128),
     "X": np.asarray([[0, 1], [1, 0]], dtype=np.complex128),
     "Z": np.diag([1, -1]).astype(np.complex128),
-    "SQRT_X": _SQRT_X,
-    "SQRT_X_DAG": _SQRT_X.conj().T,
 }
-_TWO_QUBIT: dict[str, NDArray[np.complex128]] = {
-    "CX": np.asarray([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=np.complex128),
-    "CZ": np.diag([1, 1, 1, -1]).astype(np.complex128),
-}
-
-
-def _gadget_unitary(ops: tuple[str, ...]) -> NDArray[np.complex128]:
-    """Multiply gadget instructions on qubits 0 (control) and 1 (target), big endian.
-
-    Returns
-    -------
-    numpy.ndarray
-        The 4x4 unitary in application order.
-    """
-    unitary = np.eye(4, dtype=np.complex128)
-    for op in ops:
-        name, *targets = op.split()
-        for index in range(0, len(targets), 2 if name in _TWO_QUBIT else 1):
-            if name in _TWO_QUBIT:
-                assert targets[index : index + 2] == ["0", "1"]
-                gate = _TWO_QUBIT[name]
-            else:
-                factors = [np.eye(2, dtype=np.complex128)] * 2
-                factors[int(targets[index])] = _ONE_QUBIT[name]
-                gate = np.asarray(np.kron(*factors), dtype=np.complex128)
-            unitary = gate @ unitary
-    return unitary
-
-
-def _is_multiple_of(matrix: NDArray[np.complex128], reference: NDArray[np.complex128]) -> bool:
-    return bool(np.isclose(abs(np.trace(reference.conj().T @ matrix)), 2.0))
 
 
 @pytest.mark.parametrize("element", _ALL_CLIFFORDS)
-def test_controlled_clifford_gadget_applies_element_only_on_control_one(element: C1Element) -> None:
-    unitary = _gadget_unitary(_controlled_clifford(element, 0, 1))
-    np.testing.assert_allclose(unitary[:2, 2:], 0.0, atol=1e-12)
-    np.testing.assert_allclose(unitary[2:, :2], 0.0, atol=1e-12)
-    # Each control branch may carry its own phase: the control is a basis state.
-    assert _is_multiple_of(unitary[:2, :2], np.eye(2, dtype=np.complex128))
-    assert _is_multiple_of(unitary[2:, 2:], ca.to_matrix(element))
+@pytest.mark.parametrize("record", [None, "rec[-3]"])
+def test_clifford_instructions_apply_element_in_order(element: C1Element, record: str | None) -> None:
+    unitary = np.eye(2, dtype=np.complex128)
+    for op in _clifford(element, 1, record=record):
+        if record is None:
+            name, target = op.split()
+        else:
+            gate, control, target = op.split()
+            assert control == record
+            assert gate.startswith("C")
+            name = gate[1:]
+        assert target == "1"
+        unitary = _ONE_QUBIT[name] @ unitary
+    assert np.isclose(abs(np.trace(ca.to_matrix(element).conj().T @ unitary)), 2.0)
 
 
 def _t_teleportation(
@@ -120,13 +92,6 @@ def _t_teleportation(
     return pattern, data, magic, probe
 
 
-@pytest.mark.parametrize("element", _ALL_CLIFFORDS)
-def test_fixed_clifford_applies_element(element: C1Element) -> None:
-    unitary = _gadget_unitary(_clifford(element, 1))
-    assert _is_multiple_of(unitary[:2, :2], ca.to_matrix(element))
-    np.testing.assert_allclose(unitary[:2, 2:], 0.0, atol=1e-12)
-
-
 def test_input_gates_follow_the_reset_before_prepare_noise() -> None:
     pattern, data, magic, _ = _t_teleportation()
     text = clifft_compile(
@@ -136,24 +101,20 @@ def test_input_gates_follow_the_reset_before_prepare_noise() -> None:
     assert f"RX {data}\nH {data}\nR_Z(0.25) {data}\nDEPOLARIZE1(0.01) {data}\n" in text
 
 
-def test_conditional_clifford_uses_a_fresh_ancilla_before_the_target_measurement() -> None:
+def test_conditional_clifford_uses_probe_record_before_target_measurement() -> None:
     pattern, data, _, probe = _t_teleportation()
-    text = clifft_compile(pattern, input_circuit="H 7\nCX 0 7")
-    lines = text.splitlines()
-    ancilla = 8
-    load = lines.index(f"CX rec[-2] {ancilla}")
-    assert lines[load - 1] == f"R {ancilla}"
-    gadget = tuple(lines[load + 1 : load + 5])
-    assert gadget == _controlled_clifford(ca.S, ancilla, data)
+    lines = clifft_compile(pattern, input_circuit="H 7\nCX 0 7").splitlines()
+    measure = lines.index(f"MX {data}")
     # The probe is measured before the magic qubit, so S precedes the Z correction.
-    assert lines[load + 5 : load + 7] == ["CZ rec[-1] 0", f"MX {data}"]
+    assert lines[measure - 2 : measure] == [f"CS rec[-2] {data}", f"CZ rec[-1] {data}"]
+    assert not any(line.startswith(("R ", "T ", "T_DAG ")) for line in lines)
     assert lines.index("H 7") < lines.index(f"MX {probe}")
 
 
 def test_unmeasured_output_receives_conditional_clifford_at_the_end() -> None:
     pattern, data, _, _ = _t_teleportation(readout=None)
     lines = clifft_compile(pattern).splitlines()
-    assert lines[-7:] == ["R 3", "CX rec[-2] 3", *_controlled_clifford(ca.S, 3, data), f"CZ rec[-1] {data}"]
+    assert lines[-2:] == [f"CS rec[-2] {data}", f"CZ rec[-1] {data}"]
 
 
 @pytest.mark.parametrize("value", [False, True])
@@ -164,9 +125,10 @@ def test_fixed_control_replaces_every_feedback_of_its_source(value: bool) -> Non
     # The probe's S is fixed; the magic qubit's Z feedback keeps its record.
     expected = [f"S {data}"] if value else []
     assert fixed[measure - len(expected) - 1 : measure] == [*expected, "CZ rec[-1] 0"]
-    assert not any(line.startswith(("R 3", "T ")) for line in fixed)
+    assert not any(line.startswith("CS ") for line in fixed)
     unfixed = clifft_compile(pattern).splitlines()
-    assert fixed[: unfixed.index("R 3")] == unfixed[: unfixed.index("R 3")]
+    start = unfixed.index(f"CS rec[-2] {data}")
+    assert fixed[:start] == unfixed[:start]
 
 
 def test_fixed_controls_reject_nodes_without_clifford_feedforward() -> None:
@@ -228,7 +190,9 @@ def test_clifft_t_teleportation_is_deterministic_in_all_branches(expected_bit: b
     # T maps T^dagger |+/-> to |+/->, so the corrected X readout is deterministic.
     data_gates = ("Z", "T_DAG") if expected_bit else ("T_DAG",)
     result = clifft.sample(
-        clifft.compile(clifft_compile(pattern, input_gates={data: data_gates, magic: "T"})), shots=400, seed=1
+        clifft.compile(clifft_compile(pattern, input_gates={data: data_gates, magic: "T"}), runtime_frame="auto"),
+        shots=400,
+        seed=1,
     )
     measurements = np.asarray(result.measurements, dtype=bool)
     records = _measurement_records(pattern)
@@ -255,7 +219,7 @@ def test_clifft_noise_flips_the_t_teleportation_readout() -> None:
     clifft = pytest.importorskip("clifft")
     pattern, data, magic, _ = _t_teleportation()
     text = clifft_compile(pattern, input_gates={data: "T_DAG", magic: "T"}, noise_models=[DepolarizingNoiseModel(0.05)])
-    result = clifft.sample(clifft.compile(text), shots=2000, seed=2)
+    result = clifft.sample(clifft.compile(text, runtime_frame="auto"), shots=2000, seed=2)
     assert 0.0 < np.asarray(result.observables, dtype=bool)[:, 0].mean() < 0.5
 
 
@@ -276,10 +240,12 @@ def test_clifft_conditional_clifford_matches_its_axis_action(element: C1Element,
     scheduler = Scheduler(graph, {}, {}, cflow=cflow)
     scheduler.manual_schedule(prepare_time={}, measure_time={source: 0, target: 1})
     pattern = qompile(graph, {}, {}, cflow, scheduler=scheduler)
-    result = clifft.sample(clifft.compile(clifft_compile(pattern)), shots=200, seed=3)
+    result = clifft.sample(clifft.compile(clifft_compile(pattern), runtime_frame="auto"), shots=200, seed=3)
     measurements = np.asarray(result.measurements, dtype=bool)
     corrected = measurements[measurements[:, 0]]
-    assert len(corrected) > 0
+    assert 0 < len(corrected) < len(measurements)
+    if axis == input_axis:
+        assert not measurements[~measurements[:, 0], 1].any()
     assert np.all(corrected[:, 1] == (sign == -1))
 
 
@@ -300,7 +266,7 @@ def test_clifft_encoded_steane_t_teleportation_has_silent_detectors(readout: Axi
         )
     )
     text = clifft_compile(steane.pattern, input_circuit=input_circuit)
-    result = clifft.sample(clifft.compile(text), shots=200, seed=4)
+    result = clifft.sample(clifft.compile(text, runtime_frame="auto"), shots=200, seed=4)
     measurements = np.asarray(result.measurements, dtype=bool)
     control = _measurement_records(steane.pattern).index(steane.control_node)
     assert set(measurements[:, control]) == {False, True}

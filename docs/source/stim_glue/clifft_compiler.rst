@@ -1,8 +1,7 @@
 Clifft Compiler
 ===============
 
-Install the optional Clifft integration before using this module (Clifft
-requires Python 3.12 or later):
+Install the optional Clifft integration (Clifft 0.15 or later, Python 3.12 or later):
 
 .. code-block:: console
 
@@ -12,8 +11,8 @@ requires Python 3.12 or later):
 extended with Clifft's non-Clifford gates. Unlike
 :func:`graphqomb.stim_glue.compiler.stim_compile`, it accepts patterns with
 Clifford feedforward (cflow) and non-stabilizer inputs such as
-:math:`|T\rangle`. Pass the returned text to ``clifft.compile`` and sample it
-with ``clifft.sample``.
+:math:`|T\rangle`. Use ``clifft.compile(text, runtime_frame="auto")`` to
+enable non-Pauli feedback, then sample with ``clifft.sample``.
 
 Clifford+T import
 -----------------
@@ -26,7 +25,9 @@ Stim-import subset extended by ``T`` and ``T_DAG``. It offers two lowerings:
   Cliffords. These are non-Pauli measurements. At export, ``clifft_compile``
   rotates by the negative measurement angle using T/T_DAG and measures X.
 * ``t_mode="injection"`` uses Pauli measurements, scheduled magic resources,
-  ZZ probes, and conditional S/S-dagger corrections. Preparation gates are
+  ZZ probes, and conditional S/S-dagger corrections. The exporter uses
+  ``CS`` or ``CS_DAG`` with the reported probe record as the control.
+  A flipped record selects the other branch. Preparation gates are
   returned separately and must be passed to ``clifft_compile``.
 
 .. code-block:: python
@@ -38,7 +39,8 @@ Stim-import subset extended by ``T`` and ``T_DAG``. It offers two lowerings:
    text = clifft_compile(
        imported.pattern, preparation_gates=imported.preparation_gates
    )
-   sample = clifft.sample(clifft.compile(text), shots=4096, seed=17)
+   program = clifft.compile(text, runtime_frame="auto")
+   sample = clifft.sample(program, shots=4096, seed=17)
 
 All four Clifford+T import functions accept
 ``optimize_wire_teleportations=True`` as in :doc:`importer`. The importer
@@ -51,8 +53,8 @@ the schedule and re-evaluate noise on the shortened graph.
 Write each T instruction on its own line, including inside REPEAT blocks.
 Other Clifft extensions, such as arbitrary rotations, are not imported.
 Source noise is removed by import. MBQC noise must be supplied separately
-through ``noise_models``. T-basis readout rotations and controlled-Clifford
-correction gadgets are ideal. Scheduled magic preparation gates run after
+through ``noise_models``. T-basis readout rotations and record-controlled
+corrections are ideal. Scheduled magic preparation gates run after
 the reset and before any preparation noise. The injection scheduler orders
 each ZZ probe before its magic X readout to avoid consuming all resources
 at circuit start; this ordering does not change the ideal instrument.
@@ -75,8 +77,8 @@ Online decoding of Clifford feedforward
 In fault-tolerant execution, a conditional Clifford is decided by a value
 decoded online from the records measured before it, not by the raw record of
 its cflow source: a wrong Clifford cannot be repaired by offline Pauli
-decoding. Clifft cannot call a decoder during sampling, so sample each branch
-separately:
+decoding. For an external decoder, the ``fixed_controls`` option allows
+sampling each branch separately.
 
 1. For each value ``c`` of the source, compile with
    ``fixed_controls={source: c}``. Every correction event of the source is
