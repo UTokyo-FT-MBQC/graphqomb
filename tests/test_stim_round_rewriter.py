@@ -192,6 +192,71 @@ def test_repeat_is_expanded_without_merging_measurement_layers() -> None:
     assert result.record_map == (0, 1, 2)
 
 
+@pytest.mark.parametrize("interacting_probes", [False, True])
+def test_surface_code_measure_resets_rewrite_every_round(interacting_probes: bool) -> None:
+    source = stim.Circuit.generated("surface_code:rotated_memory_z", distance=3, rounds=3)
+    result = rewrite_syndrome_rounds(source, interacting_probes=interacting_probes)
+    assert result.rewritten_rounds == 3
+    assert result.eliminated_probes == 24
+    assert [inst.num_measurements for inst in result.circuit if inst.name == "MPP"] == [8, 8, 8]
+    assert result.record_map == tuple(range(source.num_measurements))
+    assert result.circuit.has_all_flows(source.flow_generators())
+    assert source.has_all_flows(result.circuit.flow_generators())
+    ir = stim_circuit_to_ir(result.circuit)
+    assert len(ir.record_to_node) == source.num_measurements
+    assert len(ir.feedforward.parity_check_group) == source.num_detectors
+    assert len(ir.feedforward.logical_observables) == source.num_observables
+
+
+@pytest.mark.parametrize(
+    ("reset", "coupling", "readout", "product"),
+    [("R", "CX 0 1", "MRZ", "Z0"), ("RX", "CX 1 0", "MRX", "X0"), ("RY", "CX 1 0", "MRY", "X0")],
+)
+def test_measure_reset_prepares_the_next_probe_and_keeps_the_final_reset(
+    reset: str, coupling: str, readout: str, product: str
+) -> None:
+    source = stim.Circuit(f"{reset} 1\nREPEAT 2 {{\n{coupling}\n{readout}[check] !1\n}}")
+    result = rewrite_syndrome_rounds(source)
+    assert result.rewritten_rounds == 2
+    assert [str(inst) for inst in result.circuit if inst.name != "TICK"] == [
+        f"MPP[check] !{product}",
+        f"MPP[check] !{product}",
+        f"{reset}[check] 1",
+    ]
+    assert result.circuit.has_all_flows(source.flow_generators())
+    assert source.has_all_flows(result.circuit.flow_generators())
+
+
+def test_measure_reset_repeated_target_is_reset_before_its_next_readout() -> None:
+    # Stim can fuse consecutive MR instructions into a single instruction with repeated targets.
+    source = stim.Circuit("X 0\nMR 0 0\nCX 1 0\nMR 0")
+    result = rewrite_syndrome_rounds(source)
+    assert result.rewritten_rounds == 1
+    assert result.record_map == (0, 1, 2)
+    assert result.circuit.compile_sampler(seed=1).sample(1).tolist() == [[True, False, False]]
+
+
+def test_measure_reset_shares_a_layer_only_with_disjoint_readouts() -> None:
+    source = stim.Circuit("R 2 3\nCX 0 2 1 3\nMR 2\nM 3\nM[again] 2")
+    result = rewrite_syndrome_rounds(source)
+    assert result.rewritten_rounds == 1
+    assert [str(inst) for inst in result.circuit if inst.name != "TICK"] == ["MPP Z0 Z1", "R 2", "M[again] 2"]
+
+
+def test_measure_reset_mixed_with_data_remaps_feedback_and_preserves_reuse() -> None:
+    source = stim.Circuit("R 1\nCX 0 1\nMR 0 1\nDETECTOR rec[-1] rec[-2]\nCX rec[-1] 0\nM 0 1")
+    result = rewrite_syndrome_rounds(source)
+    assert result.record_map == (1, 0, 2, 3)
+    assert [str(inst) for inst in result.circuit if inst.name != "TICK"] == [
+        "MPP Z0",
+        "M 0",
+        "R 0 1",
+        "DETECTOR rec[-2] rec[-1]",
+        "CX rec[-2] 0",
+        "M 0 1",
+    ]
+
+
 def test_rounds_survive_known_initial_state_and_graph_import() -> None:
     result = rewrite_syndrome_rounds(stim.Circuit("R 0 1\nCX 0 1\nM 1\nR 1\nCX 0 1\nM 1\nDETECTOR rec[-1] rec[-2]"))
     assert result.rewritten_rounds == 2
@@ -263,7 +328,7 @@ def test_probe_coordinates_survive_references_elsewhere(before: str, after: str)
     assert result.circuit.get_final_qubit_coordinates() == {1: [1, 2]}
 
 
-@pytest.mark.parametrize("noise", ["X_ERROR(0.01) 0", "M(0.01) 0", "HERALDED_ERASE(0) 0"])
+@pytest.mark.parametrize("noise", ["X_ERROR(0.01) 0", "M(0.01) 0", "MR(0.01) 0", "HERALDED_ERASE(0) 0"])
 def test_noise_requires_explicit_caller_decision(noise: str) -> None:
     with pytest.raises(ValueError, match="ideal input"):
         rewrite_syndrome_rounds(stim.Circuit(noise))
@@ -351,6 +416,24 @@ def _assert_interacting_instrument(text: str, data: list[int]) -> None:
 # A Bell pair of probes measures an X and a Z product of the same data qubits.
 _SUPERDENSE_PAIR = "RX 2\nR 3\nCX 2 3\nCX 0 2 1 3\nCX 2 0 3 1\nCX 2 3\nM 3\nMX 2"
 _SUPERDENSE_PLAQUETTE = "RX 4\nR 5\nCX 4 5\nCX 0 4 2 5\nCX 1 4 3 5\nCX 4 0 5 2\nCX 4 1 5 3\nCX 4 5\nM 5\nMX 4"
+
+
+@pytest.mark.parametrize("separator", ["", "TICK\n"])
+def test_interacting_measure_resets_share_a_readout_group(separator: str) -> None:
+    readouts = f"MR[z] 3\nDETECTOR[z] rec[-1]\n{separator}MRX[x] 2"
+    source = stim.Circuit(_SUPERDENSE_PAIR.replace("M 3\nMX 2", readouts))
+    result = rewrite_syndrome_rounds(source, interacting_probes=True)
+    assert result.eliminated_probes == 2
+    assert [str(inst) for inst in result.circuit if inst.name != "TICK"] == [
+        "MPP[z] Z0*Z1",
+        "MPP[x] X0*X1",
+        "CX rec[-2] 1",
+        "DETECTOR[z] rec[-2]",
+        "R[z] 3",
+        "RX[x] 2",
+    ]
+    assert result.circuit.has_all_flows(source.flow_generators())
+    assert source.has_all_flows(result.circuit.flow_generators())
 
 
 def test_interacting_probes_are_retained_by_default() -> None:

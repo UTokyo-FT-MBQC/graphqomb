@@ -23,7 +23,9 @@ import stim
 
 from graphqomb.matrix import Gf2Span
 from graphqomb.stim_glue._parse import (
+    MEASURE_RESET_AXES,
     RESET_AXES,
+    RESET_GATES,
     SINGLE_MEASUREMENT_AXES,
     SINGLE_MEASUREMENT_GATES,
     iter_instructions,
@@ -101,6 +103,69 @@ def _remove_unused_probe_coordinates(circuit: stim.Circuit, eliminated: set[int]
     return output
 
 
+def _readout_annotation(inst: stim.CircuitInstruction, *, across_ticks: bool) -> bool:
+    return (
+        inst.name in _METADATA
+        and (across_ticks or inst.name != "TICK")
+        and (inst.name != "OBSERVABLE_INCLUDE" or all(t.is_measurement_record_target for t in inst.targets_copy()))
+    )
+
+
+def _split_measure_resets(circuit: stim.Circuit, *, across_ticks: bool) -> list[stim.CircuitInstruction]:
+    """Expose both halves of a measure-reset without splitting a layer of disjoint readouts.
+
+    Returns
+    -------
+    list[stim.CircuitInstruction]
+        Flattened instructions with resets immediately after the last compatible readout.
+    """
+    instructions: list[stim.CircuitInstruction] = []
+    resets: list[stim.CircuitInstruction] = []
+    reset_qubits: set[int] = set()
+    after_readout = 0
+
+    def flush_resets() -> None:
+        # Leave trailing annotations (in particular TICK) after the resets.
+        instructions[after_readout:after_readout] = resets
+        resets.clear()
+        reset_qubits.clear()
+
+    def split(inst: stim.CircuitInstruction, targets: list[stim.GateTarget]) -> None:
+        axis = MEASURE_RESET_AXES[inst.name]
+        instructions.append(
+            stim.CircuitInstruction(SINGLE_MEASUREMENT_GATES[axis], targets, inst.gate_args_copy(), tag=inst.tag)
+        )
+        # An inverted target flips the recorded result, never the prepared state.
+        resets.append(stim.CircuitInstruction(RESET_GATES[axis], [t.value for t in targets], tag=inst.tag))
+
+    for inst in iter_instructions(circuit.flattened()):
+        if inst.name in MEASURE_RESET_AXES:
+            targets = inst.targets_copy()
+            start = 0
+            for index, target in enumerate(targets):
+                # Stim can coalesce successive MR instructions on the same qubit.
+                if target.value in reset_qubits:
+                    if index > start:
+                        split(inst, targets[start:index])
+                        after_readout = len(instructions)
+                    flush_resets()
+                    start = index
+                reset_qubits.add(target.value)
+            split(inst, targets[start:])
+        else:
+            if resets and _readout_annotation(inst, across_ticks=across_ticks):
+                instructions.append(inst)
+                continue
+            if resets and (
+                inst.name not in SINGLE_MEASUREMENT_AXES or not reset_qubits.isdisjoint(_referenced_qubits(inst))
+            ):
+                flush_resets()
+            instructions.append(inst)
+        after_readout = len(instructions)
+    flush_resets()
+    return instructions
+
+
 def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements]
     circuit: stim.Circuit,
     *,
@@ -113,8 +178,10 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
     another reset. Each accepted probe is replaced by an MPP of its data
     product, whose targets are listed in the order in which the probe
     interacts with the data qubits. The instrument on the remaining wires and
-    every measurement record are preserved. A window outside the supported
-    form is copied unchanged, with the reason in ``retained_reasons``.
+    every measurement record are preserved. Measure-reset instructions are
+    split into a readout and a reset before analysis. The reset can prepare
+    the next probe or remain as an explicit operation. Unsupported windows
+    are retained in this normalized form.
 
     The acceptance conditions, the retry on the leading readouts of a
     rejected layer, and the scope of both rules are described in
@@ -143,7 +210,7 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
     ValueError
         If noise is present.
     """
-    instructions = [inst for inst in circuit.flattened() if isinstance(inst, stim.CircuitInstruction)]
+    instructions = _split_measure_resets(circuit, across_ticks=interacting_probes)
     width = circuit.num_qubits
     # Whether each measured coordinate's next reference is a reset. Pauli
     # observables protect their qubits; coordinates and record bits do not.
@@ -153,7 +220,7 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
         inst = instructions[index]
         name = inst.name
         data = stim.gate_data(name)
-        noiseless_measurements = {*SINGLE_MEASUREMENT_AXES, "MR", "MRX", "MRY", "MPP", "MXX", "MYY", "MZZ"}
+        noiseless_measurements = {*SINGLE_MEASUREMENT_AXES, "MPP", "MXX", "MYY", "MZZ"}
         if data.is_noisy_gate and (name not in noiseless_measurements or any(inst.gate_args_copy())):
             msg = "rewrite_syndrome_rounds requires ideal input; remove noise explicitly."
             raise ValueError(msg)
@@ -276,7 +343,7 @@ def rewrite_syndrome_rounds(  # ruff: ignore[complex-structure, too-many-branche
             pending.clear()
             index = stop
             continue
-        if count or inst.name in {"MR", "MRX", "MRY", "MPAD"} or inst.tag in T_ANGLES:
+        if count or inst.name == "MPAD" or inst.tag in T_ANGLES:
             for old in pending:
                 emit(old, source_count)
             pending.clear()
@@ -498,14 +565,7 @@ def _readout_group_end(
         name = instructions[position].name
         if name in SINGLE_MEASUREMENT_AXES:
             stop = position + 1
-        elif (
-            name not in _METADATA
-            or (name == "TICK" and not across_ticks)
-            or (
-                name == "OBSERVABLE_INCLUDE"
-                and any(not t.is_measurement_record_target for t in instructions[position].targets_copy())
-            )
-        ):
+        elif not _readout_annotation(instructions[position], across_ticks=across_ticks):
             break
     return stop
 

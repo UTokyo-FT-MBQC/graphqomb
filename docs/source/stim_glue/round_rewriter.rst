@@ -20,8 +20,31 @@ instrument, not a circuit-level noise model or fault-distance guarantee.
 Contract and boundary policy
 ----------------------------
 
-After expanding ``REPEAT``, the pass collects the gates preceding each
-layer of ``M``, ``MX``, and ``MY`` readouts. One layer can contain several
+After expanding ``REPEAT``, the pass splits ``MR`` (also spelled ``MRZ``),
+``MRX``, and ``MRY`` into a measurement and a reset on the same axis.
+The measurement closes the current round and the reset can prepare the
+probe for the next round. For example, the following circuit
+
+.. code-block:: text
+
+    R 2
+    REPEAT 2 {
+        CX 0 2 1 2
+        MR 2
+    }
+
+becomes two successive ``MPP Z0*Z1`` measurements followed by ``R 2``,
+with ``TICK`` instructions separating the measurements. The final reset
+preserves the prepared state of qubit 2. Both halves keep the original
+tag. A target inversion such as ``MR !2`` flips only the measurement record.
+
+Resets are placed after the other readouts of the same group on disjoint
+qubits, so tagged or mixed-axis probes can be extracted together. If the
+same qubit is read again, its reset precedes that readout, even within
+``MR 2 2``. This normalization also applies to windows that remain in gate form.
+
+The pass collects the gates preceding each layer of ``M``, ``MX``, and
+``MY`` readouts. One layer can contain several
 instructions with different axes and tags. For example, ``M[a] 6`` followed
 by ``M[b] 7`` exposes the same candidate probes as ``M 6 7``, and each
 extracted product keeps its own tag. Record annotations between readouts
@@ -35,7 +58,7 @@ are analyzed together first, and the layer alone if that group is rejected.
 Otherwise the layer is analyzed first, and together with the readouts of
 the later ticks if it is rejected.
 A Pauli-target observable ends a readout group. Other record-producing
-instructions (including ``MR``, ``MPP``, pair measurements, and ``MPAD``) and
+instructions (including ``MPP``, pair measurements, and ``MPAD``) and
 the ``T`` and ``T_DAG`` transport gates flush the pending gates unchanged.
 ``rewritten_rounds`` counts accepted windows.
 
