@@ -701,13 +701,21 @@ def test_superdense_pair_becomes_products_with_pauli_feedback() -> None:
     ]
 
 
+_SUPERDENSE_HEXAGON = (
+    "RX 6\nR 7\nCX 6 7\nCX 0 6 3 7\nCX 1 6 4 7\nCX 2 6 5 7\nCX 6 0 7 3\nCX 6 1 7 4\nCX 6 2 7 5\nCX 6 7\nM 7\nMX 6"
+)
+
+
 def test_superdense_hexagon_flows_match_source() -> None:
-    source = stim.Circuit(
-        "RX 6\nR 7\nCX 6 7\nCX 0 6 3 7\nCX 1 6 4 7\nCX 2 6 5 7\nCX 6 0 7 3\nCX 6 1 7 4\nCX 6 2 7 5\nCX 6 7\nM 7\nMX 6"
-    )
+    source = stim.Circuit(_SUPERDENSE_HEXAGON)
+    assert rewrite_syndrome_rounds(source).rewritten_rounds == 0
     result = rewrite_syndrome_rounds(source, interacting_probes=True)
     assert result.rewritten_rounds == 1
     assert result.record_map == (0, 1)
+    assert [str(inst) for inst in result.circuit if inst.name != "TICK"] == [
+        "MPP Z0*Z3*Z1*Z4*Z2*Z5 X0*X3*X1*X4*X2*X5",
+        "CX rec[-2] 3 rec[-2] 4 rec[-2] 5",
+    ]
     flows = [
         stim.Flow("ZZZZZZ -> rec[0]"),
         stim.Flow("XXXXXX -> rec[1]"),
@@ -718,6 +726,27 @@ def test_superdense_hexagon_flows_match_source() -> None:
     ]
     assert source.has_all_flows(flows)
     assert result.circuit.has_all_flows(flows)
+
+
+def test_superdense_readout_tags_select_independent_paths_and_preserve_kickback() -> None:
+    tagged = _SUPERDENSE_HEXAGON.replace("M 7", "M[gq1.path|6=0,2,4|7=1,3,5] 7").replace(
+        "MX 6", "MX[gq1.path|8=0,2,4|9=1,3,5] 6"
+    )
+    # On |+> inputs the Z record is random. Its feedback restores even Z parity.
+    source = stim.Circuit(
+        f"RX 0 1 2 3 4 5\nTICK\n{tagged}\nTICK\nM 0 1 2 3 4 5\n"
+        "DETECTOR rec[-1] rec[-2] rec[-3] rec[-4] rec[-5] rec[-6]\nDETECTOR rec[-7]"
+    )
+    rewritten = rewrite_syndrome_rounds(source, interacting_probes=True)
+    result = stim_circuit_to_pattern(rewritten.circuit, order_mpp_legs=True)
+    z_path, x_path = result.mpp_ancilla_paths[0], result.mpp_ancilla_paths[1]
+    assert z_path.labels == (6, 7)
+    assert x_path.labels == (8, 9)
+    assert set(z_path.ancilla_nodes).isdisjoint(x_path.ancilla_nodes)
+    compiled = stim.Circuit(stim_compile(result.pattern))
+    assert compiled.num_detectors == 2
+    assert compiled.detector_error_model().num_errors == 0
+    assert not compiled.reference_detector_and_observable_signs()[0].any()
 
 
 def test_interacting_readout_group_remaps_annotations_and_imports() -> None:
