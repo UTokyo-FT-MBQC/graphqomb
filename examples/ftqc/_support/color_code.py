@@ -164,4 +164,4 @@ def noisy_circuit(pattern: Pattern, p: float = 1e-3) -> stim.Circuit:
         Noisy circuit with the pattern's detectors and observables.
     """
     noise_models = [DepolarizingNoiseModel(p1=p, p2=p), MeasurementFlipNoiseModel(p=p)]
-    return stim.Circuit(stim_compile(pattern, noise_models=noise_models))
+    return stim.Circuit(stim_compile(pattern, backpropagate=False, noise_models=noise_models))

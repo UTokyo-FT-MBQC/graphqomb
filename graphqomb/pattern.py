@@ -12,7 +12,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import typing
-import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -60,32 +59,18 @@ class Pattern(Sequence[Command]):
         input_node_indices: dict[int, int],
         output_node_indices: dict[int, int],
         commands: tuple[Command, ...],
-        frame: PauliFrame | None = None,
+        frame: PauliFrame,
         input_coordinates: dict[int, tuple[float, ...]] | None = None,
         input_initializations: dict[int, Initialization] | None = None,
-        *,
-        pauli_frame: PauliFrame | None = None,
-        clifford_frame: PauliFrame | None = None,
     ) -> None:
-        frames = [value for value in (frame, pauli_frame, clifford_frame) if value is not None]
-        if len(frames) > 1:
-            msg = (
-                "Specify exactly one of frame, pauli_frame, or clifford_frame. "
-                "For dataclasses.replace(), use frame=... instead of a legacy keyword."
-            )
+        if frame is None:
+            msg = "A correction frame is required."
             raise TypeError(msg)
-        if not frames:
-            msg = "A correction frame is required: specify frame, pauli_frame, or clifford_frame."
-            raise TypeError(msg)
-        if pauli_frame is not None or clifford_frame is not None:
-            name = "pauli_frame" if pauli_frame is not None else "clifford_frame"
-            msg = f"Pattern({name}=...) is deprecated and will be removed in v0.8.0; use frame=... instead."
-            warnings.warn(msg, DeprecationWarning, stacklevel=2)
         # Frozen dataclasses require object.__setattr__ during initialization.
         object.__setattr__(self, "input_node_indices", input_node_indices)
         object.__setattr__(self, "output_node_indices", output_node_indices)
         object.__setattr__(self, "commands", commands)
-        object.__setattr__(self, "frame", frames[0])
+        object.__setattr__(self, "frame", frame)
         object.__setattr__(self, "input_coordinates", {} if input_coordinates is None else input_coordinates)
         object.__setattr__(
             self, "input_initializations", {} if input_initializations is None else input_initializations

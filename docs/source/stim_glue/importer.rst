@@ -419,7 +419,7 @@ separately from the checks of the code:
    )
 
    result = stim_text_to_pattern("MPP Z0*Z1*Z2*Z3", mpp_ancilla="cat")
-   circuit = stim.Circuit(stim_compile(result.pattern))
+   circuit = stim.Circuit(stim_compile(result.pattern, backpropagate=False))
    mask = flag_postselection_mask(circuit, CAT_FLAG_TAG)
 
 A flag check detects one fault per ring; two faults on the same ring can

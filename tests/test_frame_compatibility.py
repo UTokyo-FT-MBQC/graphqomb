@@ -46,22 +46,21 @@ def test_pattern_frame_names_share_instance(graph: GraphState, frame_type: type[
     coordinates: dict[int, tuple[float, ...]] = {0: (1.0, 2.0)}
     initializations = {0: Initialization(Axis.Y)}
     positional = Pattern({0: 0}, {2: 0}, (), frame, coordinates, initializations)
-    legacy = Pattern({0: 0}, {2: 0}, (), pauli_frame=frame)
     current = Pattern({0: 0}, {2: 0}, (), frame=frame)
-    clifford_alias = Pattern({0: 0}, {2: 0}, (), clifford_frame=frame)
 
-    for pattern in (positional, legacy, current, clifford_alias):
+    for pattern in (positional, current):
         assert pattern.frame is pattern.pauli_frame is pattern.clifford_frame is frame
     assert positional.input_coordinates is coordinates
     assert positional.input_initializations is initializations
-    assert legacy == current == clifford_alias
-    assert legacy.input_coordinates is not current.input_coordinates
-    assert legacy.input_initializations is not current.input_initializations
+    other = Pattern({0: 0}, {2: 0}, (), frame)
+    assert other == current
+    assert other.input_coordinates is not current.input_coordinates
+    assert other.input_initializations is not current.input_initializations
 
 
 def test_legacy_attribute_preserves_clifford_corrections(graph: GraphState) -> None:
     frame = CliffordFrame(graph, {}, {}, cflow={0: {2: ca.S}})
-    pattern = Pattern({0: 0}, {2: 0}, (), pauli_frame=frame)
+    pattern = Pattern({0: 0}, {2: 0}, (), frame=frame)
     pattern.pauli_frame.meas_flip(0)
 
     assert pattern.frame is frame
@@ -70,18 +69,10 @@ def test_legacy_attribute_preserves_clifford_corrections(graph: GraphState) -> N
 
 
 @pytest.mark.parametrize("name", ["pauli_frame", "clifford_frame"])
-def test_legacy_frame_keywords_warn_at_call_site(graph: GraphState, name: str) -> None:
+def test_pattern_rejects_removed_frame_keywords(graph: GraphState, name: str) -> None:
     frame = PauliFrame(graph, {}, {})
-    with pytest.warns(DeprecationWarning, match=rf"Pattern\({name}=.*v0\.8\.0.*use frame=") as recorded:
-        pattern = (
-            Pattern({}, {}, (), pauli_frame=frame)
-            if name == "pauli_frame"
-            else Pattern({}, {}, (), clifford_frame=frame)
-        )
-
-    assert pattern.frame is frame
-    assert len(recorded) == 1
-    assert recorded[0].filename == __file__
+    with pytest.raises(TypeError, match=f"unexpected keyword argument '{name}'"):
+        Pattern({}, {}, (), **{name: frame})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
 
 def test_canonical_frame_construction_and_replace_do_not_warn(graph: GraphState) -> None:
@@ -96,33 +87,10 @@ def test_canonical_frame_construction_and_replace_do_not_warn(graph: GraphState)
 
 
 def test_pattern_requires_frame() -> None:
+    with pytest.raises(TypeError, match="frame"):
+        Pattern({}, {}, ())  # type: ignore[call-arg]  # ty: ignore[missing-argument]
     with pytest.raises(TypeError, match="correction frame is required"):
-        Pattern({}, {}, ())
-
-
-@pytest.mark.parametrize(
-    "names",
-    [
-        ("frame", "pauli_frame"),
-        ("frame", "clifford_frame"),
-        ("pauli_frame", "clifford_frame"),
-        ("frame", "pauli_frame", "clifford_frame"),
-    ],
-)
-def test_pattern_rejects_conflicting_frame_names(
-    graph: GraphState,
-    names: tuple[str, ...],
-) -> None:
-    frame = PauliFrame(graph, {}, {})
-    with pytest.raises(TypeError, match="Specify exactly one"):
-        Pattern(
-            {},
-            {},
-            (),
-            frame=frame if "frame" in names else None,
-            pauli_frame=frame if "pauli_frame" in names else None,
-            clifford_frame=frame if "clifford_frame" in names else None,
-        )
+        Pattern({}, {}, (), None)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("attribute", ["commands", "frame", "clifford_frame", "pauli_frame"])
@@ -154,15 +122,36 @@ def test_dataclass_replace_preserves_frame_alias(graph: GraphState) -> None:
 
 
 @pytest.mark.parametrize("name", ["pauli_frame", "clifford_frame"])
-def test_dataclass_replace_legacy_keyword_explains_migration(graph: GraphState, name: str) -> None:
+def test_dataclass_replace_rejects_removed_frame_keywords(graph: GraphState, name: str) -> None:
     frame = PauliFrame(graph, {}, {})
     pattern = Pattern({}, {}, (), frame=frame)
-    with pytest.raises(TypeError, match=r"For dataclasses\.replace\(\), use frame="):
+    with pytest.raises(TypeError, match=f"unexpected keyword argument '{name}'"):
         (
             dataclasses.replace(pattern, pauli_frame=frame)  # type: ignore[call-arg]
             if name == "pauli_frame"
             else dataclasses.replace(pattern, clifford_frame=frame)  # type: ignore[call-arg]
         )
+
+
+def test_frame_compilation_warns_at_call_site(graph: GraphState) -> None:
+    frame = PauliFrame(graph, {}, {0: {1}}, parity_check_group=[{1}], logical_observables={0: {1}})
+    with pytest.warns(DeprecationWarning, match="detector_groups.*Feedforward.backpropagate") as detectors:
+        assert frame.detector_groups() == [{0, 1}]
+    with pytest.warns(DeprecationWarning, match="logical_observable_groups.*Feedforward.backpropagate") as observables:
+        assert frame.logical_observable_groups() == {0: {0, 1}}
+    with pytest.warns(DeprecationWarning, match="logical_observables_group.*Feedforward.backpropagate") as single:
+        assert frame.logical_observables_group({1}) == {0, 1}
+    for recorded in (detectors, observables, single):
+        assert len(recorded) == 1
+        assert recorded[0].filename == __file__
+
+
+def test_detector_diagnostics_do_not_warn(graph: GraphState) -> None:
+    frame = PauliFrame(graph, {}, {0: {1}}, parity_check_group=[{1}])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert len(frame.detector_stabilizers()) == 1
+        assert len(frame.detector_determinism()) == 1
 
 
 @pytest.mark.parametrize("coset", ca.TRANSVERSAL)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import warnings
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -196,7 +197,9 @@ def test_ptn_roundtrip_and_stim_export_do_not_backpropagate_again() -> None:
 
     assert restored.frame.parity_check_group == [{0, 1}, {0, 1, 2}]
     assert restored.frame.logical_observables == {5: {0, 1, 2}}
-    circuit = stim.Circuit(stim_compile(restored, backpropagate=False))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        circuit = stim.Circuit(stim_compile(restored, backpropagate=False))
     assert circuit.num_detectors == 2
     assert circuit.num_observables == 6
     assert all("rec[" not in str(op) for op in circuit if op.name in {"CX", "CZ"})
@@ -218,8 +221,13 @@ def test_retained_pauli_feedback_is_executed_by_stim_instead_of_expanding_annota
     assert isinstance(detector, stim.CircuitInstruction)
     assert {target.value for target in detector.targets_copy()} == {-3, -1}
     compiled_circuit = stim.Circuit(stim_compile(qompile(graph, original.backpropagate(graph)), backpropagate=False))
-    legacy_circuit = stim.Circuit(stim_compile(pattern))
-    assert legacy_circuit == stim.Circuit(stim_compile(pattern, backpropagate=True))
+    with pytest.warns(DeprecationWarning, match="backpropagate=True.*backpropagate=False") as implicit:
+        legacy_circuit = stim.Circuit(stim_compile(pattern))
+    with pytest.warns(DeprecationWarning, match="backpropagate=True.*backpropagate=False") as explicit:
+        assert legacy_circuit == stim.Circuit(stim_compile(pattern, backpropagate=True))
+    for recorded in (implicit, explicit):
+        assert len(recorded) == 1
+        assert recorded[0].filename == __file__
     assert all("rec[" not in str(op) for op in legacy_circuit if op.name in {"CX", "CZ"})
     legacy_detector = next(op for op in legacy_circuit if op.name == "DETECTOR")
     assert isinstance(legacy_detector, stim.CircuitInstruction)

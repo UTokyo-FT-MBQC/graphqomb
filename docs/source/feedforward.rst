@@ -51,25 +51,35 @@ runtime frame. It does not apply another parity transformation. The existing
 map-based qompile arguments remain available. ``pattern.frame.feedforward``
 returns an independent static IR snapshot for transformation and recompilation.
 The stored ``frame.parity_check_group`` and ``frame.logical_observables``
-are the supports over that pattern's reported records. The frame's
-``detector_groups`` method provides nominal-basis supports for determinism
-diagnostics; it is not a compilation step and rejects Clifford-influenced
-raw-record expansion. The frame's ``logical_observable_groups`` and
-``logical_observables_group`` methods also remain available for legacy
-nominal-basis compilation. Frame-side compilation and the legacy Stim export
-path are scheduled for deprecation in v0.8.0; no warning is emitted yet.
-New workflows transform observables together with correction maps using
-``Feedforward.backpropagate``.
+are the supports over that pattern's reported records. For diagnostics,
+call ``frame.detector_stabilizers()`` or ``frame.detector_determinism()``.
+Both reject Clifford-influenced raw-record expansion.
 
 Parity expansion uses one iterative affine-substitution implementation for
 compilation and diagnostics, without recursive closures or persistent frame
 caches.
 
+Migrating Stim export in 0.8.0
+------------------------------
+
+Calls to ``frame.detector_groups()``, ``frame.logical_observable_groups()``
+and ``frame.logical_observables_group(target_nodes)`` now emit
+``DeprecationWarning``. Put detector and observable seeds in ``Feedforward``
+before compilation, as shown above. Read the resulting supports from
+``compiled.parity_check_group`` and ``compiled.logical_observables``.
+For Pauli feedback, export the pattern as follows::
+
+    from graphqomb.stim_glue import stim_compile
+
+    compiled = feedforward.backpropagate(graph)
+    pattern = qompile(graph, compiled)
+    circuit_text = stim_compile(pattern, backpropagate=False)
+
 ``stim_compile(pattern, backpropagate=False)`` serializes stored supports
 directly and executes any retained Pauli feedforward as record-controlled
 corrections at measurement/output boundaries, without further backpropagation.
-For compatibility, ``stim_compile(pattern)`` defaults to ``backpropagate=True``:
-it expands supports through the frame's legacy methods and emits nominal
+Omitting ``backpropagate`` or passing ``True`` emits ``DeprecationWarning``.
+This legacy path expands supports through the frame and emits nominal
 measurements without executing retained correction maps. In particular, the
 legacy path leaves quantum-output corrections implicit. Both paths reject
 nontrivial cflow.

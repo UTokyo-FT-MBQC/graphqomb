@@ -8,6 +8,7 @@ This module provides:
 from __future__ import annotations
 
 import math
+import warnings
 from io import StringIO
 from typing import TYPE_CHECKING
 
@@ -37,6 +38,7 @@ from graphqomb.noise_model import (
     default_noise_placement,
     noise_op_to_stim,
 )
+from graphqomb.pauli_frame import _nominal_detector_groups, _nominal_logical_observable_groups
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -104,14 +106,18 @@ class _StimCompiler:
         return self._stim_io.getvalue().strip()
 
     def _emit_detectors(self, total_measurements: int) -> None:
-        groups = self._pframe.detector_groups() if self._backpropagate else self._pframe.parity_check_group
+        groups = _nominal_detector_groups(self._pframe) if self._backpropagate else self._pframe.parity_check_group
         for checks, tag in zip(groups, self._pframe.parity_check_tags, strict=True):
             targets = [f"rec[{self._meas_order[c] - total_measurements}]" for c in checks]
             tag_suffix = f"[{escape_tag(tag)}]" if tag and self._emit_tags else ""
             self._stim_io.write(f"DETECTOR{tag_suffix} {' '.join(targets)}\n")
 
     def _emit_observables(self, total_measurements: int) -> None:
-        groups = self._pframe.logical_observable_groups() if self._backpropagate else self._pframe.logical_observables
+        groups = (
+            _nominal_logical_observable_groups(self._pframe)
+            if self._backpropagate
+            else self._pframe.logical_observables
+        )
         for log_idx, group in sorted(groups.items()):
             targets = [f"rec[{self._meas_order[n] - total_measurements}]" for n in group]
             self._stim_io.write(f"OBSERVABLE_INCLUDE({log_idx}) {' '.join(targets)}\n")
@@ -315,7 +321,11 @@ def stim_compile(
         measurements, without executing the retained correction maps. False
         serializes stored parity supports and executes retained Pauli feedback,
         including corrections on quantum outputs. Defaults to True for
-        compatibility; deprecation of the legacy path is planned for v0.8.0.
+        compatibility.
+
+        .. deprecated:: 0.8.0
+            Passing ``backpropagate=True`` or omitting the argument emits
+            ``DeprecationWarning``. Use ``backpropagate=False`` for new code.
     emit_qubit_coords : `bool`, optional
         Whether to emit QUBIT_COORDS instructions for nodes with coordinates,
         by default True.
@@ -347,8 +357,6 @@ def stim_compile(
     The default path expands detector and observable supports using the frame's
     nominal-basis compilation methods, preserving the historical export path.
     It leaves corrections implicit, including on unmeasured quantum outputs.
-    This path is retained until its planned deprecation in v0.8.0; no warning
-    is emitted yet.
 
     For the Feedforward workflow, call ``Feedforward.backpropagate`` before
     ``qompile`` and export with ``backpropagate=False``. Stored supports are
@@ -366,13 +374,14 @@ def stim_compile(
     --------
     Basic compilation without noise:
 
-    >>> # stim_str = stim_compile(pattern)
+    >>> # stim_str = stim_compile(pattern, backpropagate=False)
 
     With depolarizing and measurement flip noise:
 
     >>> from graphqomb.noise_model import DepolarizingNoiseModel, MeasurementFlipNoiseModel
     >>> # stim_str = stim_compile(
     >>> #     pattern,
+    >>> #     backpropagate=False,
     >>> #     noise_models=[
     >>> #         DepolarizingNoiseModel(p1=0.001, p2=0.01),
     >>> #         MeasurementFlipNoiseModel(p=0.001)
@@ -385,6 +394,13 @@ def stim_compile(
             "Clifford feedforward (cflow), which stim classical feedback cannot express."
         )
         raise ValueError(msg)
+    if backpropagate:
+        msg = (
+            "stim_compile with backpropagate=True (the default) is deprecated since 0.8.0. "
+            "Use Feedforward.backpropagate(graph) before qompile() and export with "
+            "stim_compile(pattern, backpropagate=False)."
+        )
+        warnings.warn(msg, DeprecationWarning, stacklevel=2)
     compiler = _StimCompiler(
         pattern,
         backpropagate=backpropagate,
