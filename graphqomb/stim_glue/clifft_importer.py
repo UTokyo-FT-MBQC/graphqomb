@@ -131,6 +131,7 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
+    order_mpp_legs: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -154,6 +155,9 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
     optimize_wire_teleportations : `bool`, optional
         Cancel adjacent Hadamard teleportations on graph wires before T
         injection and scheduling. Defaults to False. This changes noise sites.
+    order_mpp_legs : `bool`, optional
+        Order each ancilla's data legs as in `stim_circuit_to_pattern`.
+        Defaults to False.
 
     Returns
     -------
@@ -178,6 +182,7 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
             merge_safe_ticks=merge_safe_ticks,
             optimize_wire_teleportations=optimize_wire_teleportations,
         ),
+        order_mpp_legs=order_mpp_legs,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )
@@ -193,6 +198,7 @@ def clifft_file_to_pattern(  # ruff:ignore[too-many-arguments]
     mpp_ancilla: Literal["single", "cat"] = "single",
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
+    order_mpp_legs: bool = False,
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
@@ -212,6 +218,7 @@ def clifft_file_to_pattern(  # ruff:ignore[too-many-arguments]
         mpp_ancilla=mpp_ancilla,
         merge_safe_ticks=merge_safe_ticks,
         optimize_wire_teleportations=optimize_wire_teleportations,
+        order_mpp_legs=order_mpp_legs,
         schedule_config=schedule_config,
         schedule_timeout=schedule_timeout,
     )

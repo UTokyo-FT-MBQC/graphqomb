@@ -187,7 +187,6 @@ class _ClifftCompiler(_StimCompiler):
     ) -> None:
         super().__init__(
             pattern,
-            backpropagate=False,
             emit_qubit_coords=emit_qubit_coords,
             noise_models=noise_models,
             tick_duration=tick_duration,
@@ -324,7 +323,7 @@ def clifft_compile(  # ruff:ignore[too-many-arguments]
     Notes
     -----
     Detector and observable supports are serialized as stored, as in
-    ``stim_compile(pattern, backpropagate=False)``. Retained corrections run
+    ``stim_compile(pattern)``. Retained corrections run
     right before the corrected node's measurement, or at the end for
     unmeasured outputs, in the order of `graphqomb.pauli_frame.CliffordFrame`.
 

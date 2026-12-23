@@ -89,14 +89,15 @@ argument required when compiling the optimized maps. Detector and observable
 compilation is performed before lowering with
 ``Feedforward.backpropagate(graph)``. It stops at protected records and retains
 their Clifford and Pauli dependencies. See :doc:`feedforward`.
-The frame's ``detector_groups`` supplies nominal-basis supports for detector
-certification, which remains separate and rejects Clifford-influenced
-nominal-basis analysis. The ``logical_observable_groups`` and
-``logical_observables_group`` methods remain available for legacy observable
-compilation and default Stim export. Deprecation of frame-side compilation and
-the legacy export path is planned for v0.8.0, with no warning emitted yet.
-Use ``Feedforward`` for new compilation workflows and export their stored
-supports with ``stim_compile(pattern, backpropagate=False)``.
+For detector diagnostics, call ``detector_stabilizers()`` or
+``detector_determinism()`` directly. These checks still reject
+Clifford-influenced nominal-basis analysis.
+
+.. versionchanged:: 0.8.0
+   The frame methods ``detector_groups()``, ``logical_observable_groups()``,
+   and ``logical_observables_group(target_nodes)`` were removed.
+   Use the supports returned by ``Feedforward.backpropagate(graph)`` and
+   export the resulting pattern with ``stim_compile(pattern)``.
 
 Frame Factory
 -------------

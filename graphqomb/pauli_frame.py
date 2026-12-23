@@ -21,7 +21,7 @@ from graphqomb.common import Axis, determine_pauli_axis
 from graphqomb.feedforward import Feedforward, _expand_parity_supports, _normalize_cflow, check_flow
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from graphqomb.clifford_algebra import C1Element
@@ -217,25 +217,6 @@ class PauliFrame:
         """
         return self.inv_xflow.get(node, set()) | self.inv_zflow.get(node, set())
 
-    def detector_groups(self) -> list[set[int]]:
-        r"""Expand detector supports into nominal-basis records.
-
-        The legacy Stim export path and determinism checks use this view. Stored
-        ``parity_check_group`` supports refer to this frame's adapted records.
-        Use ``feedforward.backpropagate(graphstate)`` to transform both the maps
-        and their parities before recompiling. Clifford-influenced raw-record
-        expansion and certification remain unsupported.
-
-        Frame-side compilation is retained for compatibility; deprecation is
-        planned for v0.8.0. No deprecation warning is emitted yet.
-
-        Returns
-        -------
-        `list`\[`set`\[`int`\]\]
-            The parity check groups.
-        """
-        return self._nominal_parity_groups(self.parity_check_group)
-
     def detector_stabilizers(self) -> list[dict[int, Axis]]:
         r"""Get the graph-state stabilizer associated with each detector.
 
@@ -258,7 +239,9 @@ class PauliFrame:
             Detector stabilizers, represented by their non-identity Pauli axes.
         """
         z_measurements = self._z_measurements()
-        return [self._detector_stabilizer(group, z_measurements=z_measurements) for group in self.detector_groups()]
+        return [
+            self._detector_stabilizer(group, z_measurements=z_measurements) for group in self._nominal_detector_groups()
+        ]
 
     def detector_determinism(self) -> list[bool]:
         r"""Determine whether each detector has deterministic measurement parity.
@@ -271,9 +254,9 @@ class PauliFrame:
         Returns
         -------
         `list`\[`bool`\]
-            Determinism flags in the same order as `detector_groups`.
+            Determinism flags in the same order as `parity_check_group`.
         """
-        groups = self.detector_groups()
+        groups = self._nominal_detector_groups()
         z_measurements = self._z_measurements()
         stabilizers = [self._detector_stabilizer(group, z_measurements=z_measurements) for group in groups]
         unmeasured_outputs = self.graphstate.output_node_indices.keys() - self.graphstate.meas_bases.keys()
@@ -377,45 +360,11 @@ class PauliFrame:
             stabilizer[node] = Axis.Y if has_x and has_z else Axis.X if has_x else Axis.Z
         return stabilizer
 
-    def logical_observable_groups(self) -> dict[int, set[int]]:
-        r"""Expand all indexed logical observables into nominal-basis records.
-
-        Retained for legacy Stim export, with deprecation planned for v0.8.0.
-        New workflows transform maps and supports together using
-        ``feedforward.backpropagate(graphstate)``. This method does not mutate
-        the frame or absorb retained corrections into its stored supports.
-
-        Returns
-        -------
-        `dict`\[`int`, `set`\[`int`\]\]
-            Independent expanded supports keyed by logical index.
-        """
-        groups = self._nominal_parity_groups(list(self.logical_observables.values()))
-        return dict(zip(self.logical_observables, groups, strict=True))
-
-    def logical_observables_group(self, target_nodes: Collection[int]) -> set[int]:
-        r"""Expand one logical-observable support into nominal-basis records.
-
-        Retained for compatibility, with deprecation planned for v0.8.0.
-        Clifford-influenced nominal-basis expansion remains unsupported.
-
-        Parameters
-        ----------
-        target_nodes : `collections.abc.Collection`\[`int`\]
-            Observable seed nodes.
-
-        Returns
-        -------
-        `set`\[`int`\]
-            An independent expanded support.
-        """
-        return self._nominal_parity_groups([set(target_nodes)])[0]
-
-    def _nominal_parity_groups(self, groups: Sequence[AbstractSet[int]]) -> list[set[int]]:
+    def _nominal_detector_groups(self) -> list[set[int]]:
         r"""Build fixed-axis dependencies for nominal-basis diagnostic queries.
 
-        Legacy export and determinism checks use this view. Validate the entire reached
-        closure, even when some paths later cancel, before affine substitution.
+        Validate the full dependency closure before affine substitution,
+        even when some paths later cancel.
 
         Returns
         -------
@@ -431,7 +380,7 @@ class PauliFrame:
         """
         clifford_targets = {target for source, targets in self.cflow.items() for target in targets if target != source}
         meas_bases = self.graphstate.meas_bases
-        pending = [node for group in groups for node in group]
+        pending = [node for group in self.parity_check_group for node in group]
         dependencies: dict[int, set[int]] = {}
         while pending:
             node = pending.pop()
@@ -453,7 +402,7 @@ class PauliFrame:
                 raise ValueError(msg)
             dependencies[node] = parents
             pending.extend(parents - dependencies.keys())
-        return _expand_parity_supports(groups, dependencies)
+        return _expand_parity_supports(self.parity_check_group, dependencies)
 
 
 class CliffordFrame(PauliFrame):

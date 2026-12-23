@@ -16,6 +16,7 @@ This package provides:
 - `StimImportResult`: Result of importing a supported Stim circuit.
 - `StimImportIR`: Graph, feedforward, source mappings, and injection measurement order before scheduling.
 - `CAT_FLAG_TAG`: The detector tag of the flag checks added by ``mpp_ancilla="cat"``.
+- `MppAncillaPath`: An open path of ancillas with ordered groups of MPP legs.
 - `MppCatRing`: Cat nodes and connectors of a Pauli product imported with ``mpp_ancilla="cat"``.
 - `transpile`: Function to transpile a Stim Clifford circuit into the Clifford J/CZ basis.
 - `optimize_j_cz`: Function to remove redundant Clifford J and CZ gates.
@@ -42,6 +43,7 @@ from graphqomb.stim_glue.clifft_importer import (
 from graphqomb.stim_glue.compiler import stim_compile
 from graphqomb.stim_glue.importer import (
     CAT_FLAG_TAG,
+    MppAncillaPath,
     MppCatRing,
     StimImportIR,
     StimImportResult,
@@ -66,6 +68,7 @@ __all__ = [
     "CAT_FLAG_TAG",
     "FLAG_DETECTOR_TAG",
     "STIM_GATE_J_ANGLES",
+    "MppAncillaPath",
     "MppCatRing",
     "RoundRewriteResult",
     "StimImportIR",
