@@ -69,7 +69,7 @@ Use with stim_compile:
 
 >>> from graphqomb.stim_glue import stim_compile
 >>> # pattern = ...  # your compiled pattern
->>> # stim_str = stim_compile(pattern, backpropagate=False, noise_models=[DepolarizingNoise(0.001, 0.01)])
+>>> # stim_str = stim_compile(pattern, noise_models=[DepolarizingNoise(0.001, 0.01)])
 
 Use heralded noise that adds measurement records:
 
@@ -990,7 +990,7 @@ class DepolarizingNoiseModel(NoiseModel):
     >>> from graphqomb.noise_model import DepolarizingNoiseModel
     >>> model = DepolarizingNoiseModel(p1=0.001, p2=0.01)
     >>> # Use with stim_compile:
-    >>> # stim_compile(pattern, backpropagate=False, noise_models=[model])
+    >>> # stim_compile(pattern, noise_models=[model])
     """
 
     def __init__(self, p1: float, p2: float | None = None) -> None:
@@ -1040,7 +1040,7 @@ class MeasurementFlipNoiseModel(NoiseModel):
     >>> from graphqomb.noise_model import MeasurementFlipNoiseModel
     >>> model = MeasurementFlipNoiseModel(p=0.001)
     >>> # Use with stim_compile:
-    >>> # stim_compile(pattern, backpropagate=False, noise_models=[model])
+    >>> # stim_compile(pattern, noise_models=[model])
     """
 
     def __init__(self, p: float) -> None:

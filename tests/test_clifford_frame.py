@@ -127,15 +127,9 @@ def test_detector_certification_raises_for_cflow_influenced_nodes() -> None:
         logical_observables={0: {1}},
     )
     with pytest.raises(NotImplementedError, match="Clifford feedforward"):
-        frame.detector_groups()
-    with pytest.raises(NotImplementedError, match="Clifford feedforward"):
         frame.detector_stabilizers()
     with pytest.raises(NotImplementedError, match="Clifford feedforward"):
         frame.detector_determinism()
-    with pytest.raises(NotImplementedError, match="Clifford feedforward"):
-        frame.logical_observables_group({1})
-    with pytest.raises(NotImplementedError, match="Clifford feedforward"):
-        frame.logical_observable_groups()
 
 
 def test_detector_certification_still_works_for_uninfluenced_nodes() -> None:
@@ -148,7 +142,8 @@ def test_detector_certification_still_works_for_uninfluenced_nodes() -> None:
         parity_check_group=[{1}],
     )
     frame_without_cflow = CliffordFrame(graph, xflow={0: {1}}, zflow={}, parity_check_group=[{1}])
-    assert frame_with_cflow.detector_groups() == frame_without_cflow.detector_groups()
+    assert frame_with_cflow.detector_stabilizers() == frame_without_cflow.detector_stabilizers()
+    assert frame_with_cflow.detector_determinism() == frame_without_cflow.detector_determinism()
 
 
 def test_event_order_is_recorded_also_for_commuting_corrections() -> None:

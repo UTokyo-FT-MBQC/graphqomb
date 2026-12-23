@@ -94,11 +94,11 @@ For detector diagnostics, call ``detector_stabilizers()`` or
 ``detector_determinism()`` directly. These checks still reject
 Clifford-influenced nominal-basis analysis.
 
-.. deprecated:: 0.8.0
+.. versionchanged:: 0.8.0
    The frame methods ``detector_groups()``, ``logical_observable_groups()``,
-   and ``logical_observables_group(target_nodes)`` emit ``DeprecationWarning``.
+   and ``logical_observables_group(target_nodes)`` were removed.
    Use the supports returned by ``Feedforward.backpropagate(graph)`` and
-   export the resulting pattern with ``stim_compile(pattern, backpropagate=False)``.
+   export the resulting pattern with ``stim_compile(pattern)``.
 
 Frame Factory
 -------------

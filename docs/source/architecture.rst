@@ -82,8 +82,7 @@ GraphQOMB is most useful in the middle of a broader MBQC toolchain:
   GraphQOMB handles feedforward validation, schedule construction, pattern lowering, simulation, and pattern-level metrics.
 - **Downstream**
   Compatible patterns can be exported with :func:`graphqomb.stim_glue.compiler.stim_compile` for Stim-oriented workflows.
-  With ``backpropagate=False``, export serializes stored parity supports and
-  executes retained Pauli feedback. The default ``backpropagate=True`` has
-  been deprecated since 0.8.0. See :doc:`feedforward` for migration steps.
+  Export serializes stored parity supports and executes retained Pauli
+  feedback. To compile parities before lowering, see :doc:`feedforward`.
 
 This separation is the main reason the package is documented as a compiler framework rather than a thin wrapper around another MBQC package.

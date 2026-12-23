@@ -10,7 +10,6 @@ This module provides:
 from __future__ import annotations
 
 import itertools
-import warnings
 from collections import defaultdict
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -22,7 +21,7 @@ from graphqomb.common import Axis, determine_pauli_axis
 from graphqomb.feedforward import Feedforward, _expand_parity_supports, _normalize_cflow, check_flow
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from graphqomb.clifford_algebra import C1Element
@@ -30,14 +29,6 @@ if TYPE_CHECKING:
 
 
 _EMPTY_CFLOW: Mapping[int, Mapping[int, C1Element]] = MappingProxyType({})
-
-
-def _warn_frame_compilation(method: str) -> None:
-    msg = (
-        f"PauliFrame.{method}() is deprecated since 0.8.0. "
-        "Use Feedforward.backpropagate(graph) before qompile() for parity compilation."
-    )
-    warnings.warn(msg, DeprecationWarning, stacklevel=3)
 
 
 class PauliFrame:
@@ -226,28 +217,6 @@ class PauliFrame:
         """
         return self.inv_xflow.get(node, set()) | self.inv_zflow.get(node, set())
 
-    def detector_groups(self) -> list[set[int]]:
-        r"""Expand detector supports into nominal-basis records.
-
-        The legacy Stim export path and determinism checks use this view. Stored
-        ``parity_check_group`` supports refer to this frame's adapted records.
-        Use ``feedforward.backpropagate(graphstate)`` to transform both the maps
-        and their parities before recompiling. Clifford-influenced raw-record
-        expansion and certification remain unsupported.
-
-        .. deprecated:: 0.8.0
-            Use ``Feedforward.backpropagate(graph)`` before ``qompile`` for
-            compilation. For diagnostics, call ``detector_determinism()`` or
-            ``detector_stabilizers()`` directly.
-
-        Returns
-        -------
-        `list`\[`set`\[`int`\]\]
-            The parity check groups.
-        """
-        _warn_frame_compilation("detector_groups")
-        return _nominal_detector_groups(self)
-
     def detector_stabilizers(self) -> list[dict[int, Axis]]:
         r"""Get the graph-state stabilizer associated with each detector.
 
@@ -271,7 +240,7 @@ class PauliFrame:
         """
         z_measurements = self._z_measurements()
         return [
-            self._detector_stabilizer(group, z_measurements=z_measurements) for group in _nominal_detector_groups(self)
+            self._detector_stabilizer(group, z_measurements=z_measurements) for group in self._nominal_detector_groups()
         ]
 
     def detector_determinism(self) -> list[bool]:
@@ -285,9 +254,9 @@ class PauliFrame:
         Returns
         -------
         `list`\[`bool`\]
-            Determinism flags in the same order as `detector_groups`.
+            Determinism flags in the same order as `parity_check_group`.
         """
-        groups = _nominal_detector_groups(self)
+        groups = self._nominal_detector_groups()
         z_measurements = self._z_measurements()
         stabilizers = [self._detector_stabilizer(group, z_measurements=z_measurements) for group in groups]
         unmeasured_outputs = self.graphstate.output_node_indices.keys() - self.graphstate.meas_bases.keys()
@@ -391,94 +360,49 @@ class PauliFrame:
             stabilizer[node] = Axis.Y if has_x and has_z else Axis.X if has_x else Axis.Z
         return stabilizer
 
-    def logical_observable_groups(self) -> dict[int, set[int]]:
-        r"""Expand all indexed logical observables into nominal-basis records.
+    def _nominal_detector_groups(self) -> list[set[int]]:
+        r"""Build fixed-axis dependencies for nominal-basis diagnostic queries.
 
-        .. deprecated:: 0.8.0
-            Use ``Feedforward.backpropagate(graph)`` before ``qompile`` and
-            read ``logical_observables`` from the returned feedforward.
-
-        Returns
-        -------
-        `dict`\[`int`, `set`\[`int`\]\]
-            Independent expanded supports keyed by logical index.
-        """
-        _warn_frame_compilation("logical_observable_groups")
-        return _nominal_logical_observable_groups(self)
-
-    def logical_observables_group(self, target_nodes: Collection[int]) -> set[int]:
-        r"""Expand one logical-observable support into nominal-basis records.
-
-        .. deprecated:: 0.8.0
-            Include the support in ``Feedforward.logical_observables`` and
-            call ``Feedforward.backpropagate(graph)`` before ``qompile``.
-
-        Parameters
-        ----------
-        target_nodes : `collections.abc.Collection`\[`int`\]
-            Observable seed nodes.
+        Validate the full dependency closure before affine substitution,
+        even when some paths later cancel.
 
         Returns
         -------
-        `set`\[`int`\]
-            An independent expanded support.
+        `list`\[`set`\[`int`\]\]
+            Supports over nominal-basis records for diagnostics and certification.
+
+        Raises
+        ------
+        ValueError
+            If a participating node is not measured along an exact Pauli axis.
+        NotImplementedError
+            If the reached closure contains a Clifford target.
         """
-        _warn_frame_compilation("logical_observables_group")
-        return _nominal_parity_groups(self, [set(target_nodes)])[0]
-
-
-def _nominal_detector_groups(frame: PauliFrame) -> list[set[int]]:
-    return _nominal_parity_groups(frame, frame.parity_check_group)
-
-
-def _nominal_logical_observable_groups(frame: PauliFrame) -> dict[int, set[int]]:
-    groups = _nominal_parity_groups(frame, list(frame.logical_observables.values()))
-    return dict(zip(frame.logical_observables, groups, strict=True))
-
-
-def _nominal_parity_groups(frame: PauliFrame, groups: Sequence[AbstractSet[int]]) -> list[set[int]]:
-    r"""Build fixed-axis dependencies for nominal-basis diagnostic queries.
-
-    Legacy export and determinism checks use this view. Validate the entire reached
-    closure, even when some paths later cancel, before affine substitution.
-
-    Returns
-    -------
-    `list`\[`set`\[`int`\]\]
-        Supports over nominal-basis records for diagnostics and certification.
-
-    Raises
-    ------
-    ValueError
-        If a participating node is not measured along an exact Pauli axis.
-    NotImplementedError
-        If the reached closure contains a Clifford target.
-    """
-    clifford_targets = {target for source, targets in frame.cflow.items() for target in targets if target != source}
-    meas_bases = frame.graphstate.meas_bases
-    pending = [node for group in groups for node in group]
-    dependencies: dict[int, set[int]] = {}
-    while pending:
-        node = pending.pop()
-        if node in dependencies:
-            continue
-        if node in clifford_targets:
-            msg = f"Node {node} is subject to Clifford feedforward (cflow); nominal-basis analysis is unsupported."
-            raise NotImplementedError(msg)
-        basis = meas_bases.get(node)
-        axis = determine_pauli_axis(basis) if basis is not None else None
-        if axis is Axis.X:
-            parents = set(frame.inv_zflow.get(node, ()))
-        elif axis is Axis.Y:
-            parents = frame.inv_xflow.get(node, set()) ^ frame.inv_zflow.get(node, set())
-        elif axis is Axis.Z:
-            parents = set(frame.inv_xflow.get(node, ()))
-        else:
-            msg = f"Unexpected measurement axis at node {node}: {axis}"
-            raise ValueError(msg)
-        dependencies[node] = parents
-        pending.extend(parents - dependencies.keys())
-    return _expand_parity_supports(groups, dependencies)
+        clifford_targets = {target for source, targets in self.cflow.items() for target in targets if target != source}
+        meas_bases = self.graphstate.meas_bases
+        pending = [node for group in self.parity_check_group for node in group]
+        dependencies: dict[int, set[int]] = {}
+        while pending:
+            node = pending.pop()
+            if node in dependencies:
+                continue
+            if node in clifford_targets:
+                msg = f"Node {node} is subject to Clifford feedforward (cflow); nominal-basis analysis is unsupported."
+                raise NotImplementedError(msg)
+            basis = meas_bases.get(node)
+            axis = determine_pauli_axis(basis) if basis is not None else None
+            if axis is Axis.X:
+                parents = set(self.inv_zflow.get(node, ()))
+            elif axis is Axis.Y:
+                parents = self.inv_xflow.get(node, set()) ^ self.inv_zflow.get(node, set())
+            elif axis is Axis.Z:
+                parents = set(self.inv_xflow.get(node, ()))
+            else:
+                msg = f"Unexpected measurement axis at node {node}: {axis}"
+                raise ValueError(msg)
+            dependencies[node] = parents
+            pending.extend(parents - dependencies.keys())
+        return _expand_parity_supports(self.parity_check_group, dependencies)
 
 
 class CliffordFrame(PauliFrame):

@@ -28,13 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MPP Target Order of `rewrite_syndrome_rounds`**: The targets of each emitted MPP are listed in the order in which the probe interacts with the data qubits, instead of ascending qubit order. With `interacting_probes=True` the order is that in which the data qubits first share a gate with a probe of the window. The measured products are unchanged; the importer reads the target order as the leg order of `StimImportIR.mpp_legs`.
 - **Python Support**: Dropped Python 3.10 support, which reached end of life in October 2026. Now requires Python >=3.11, <3.15. Patched releases of Pillow, filelock, and soupsieve require Python 3.11 or later, so the lockfile can now move past vulnerable versions.
 
-### Deprecated
-
-- **Frame-side parity compilation**. `PauliFrame.detector_groups()`, `logical_observable_groups()`, and `logical_observables_group()` now emit `DeprecationWarning`. Call `feedforward.backpropagate(graph)` before `qompile` to compile detector and observable supports together with the correction maps. For detector diagnostics, `detector_stabilizers()` and `detector_determinism()` remain supported.
-- **Legacy Stim export**. Both `stim_compile(pattern)` and `stim_compile(pattern, backpropagate=True)` now emit `DeprecationWarning` and preserve their previous output. Use `stim_compile(pattern, backpropagate=False)` to export stored supports and execute remaining Pauli corrections, including those on quantum outputs.
-
 ### Removed
 
+- **Frame-side parity compilation**. Removed `PauliFrame.detector_groups()`, `logical_observable_groups()`, and `logical_observables_group()`. Call `feedforward.backpropagate(graph)` before `qompile` to compile detector and observable supports together with the correction maps. For detector diagnostics, use `detector_stabilizers()` and `detector_determinism()`.
+- **Legacy Stim export**. `stim_compile(pattern)` now writes stored detector and observable supports and executes retained Pauli feedback, including corrections on quantum outputs. This is the previous `backpropagate=False` behavior. Explicit `False` still works. Passing `backpropagate=True` raises `ValueError`. To combine feedback into parities before export, use `qompile(graph, feedforward.backpropagate(graph))`.
 - **Pattern constructor keywords**. Replace `Pattern(..., pauli_frame=frame)` and `Pattern(..., clifford_frame=frame)` with `Pattern(..., frame=frame)`. The fourth positional argument and the read-only aliases `pattern.pauli_frame` and `pattern.clifford_frame` remain available.
 
 ### Fixed

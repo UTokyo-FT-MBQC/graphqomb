@@ -156,7 +156,7 @@ def test_long_dependency_chain_does_not_use_recursive_full_closure_caches() -> N
     assert compiled.parity_check_group == [set(range(length))]
     assert compiled.xflow == {}
     frame = PauliFrame(graph, original.xflow, {}, parity_check_group=original.parity_check_group)
-    assert frame.detector_groups() == compiled.parity_check_group
+    assert frame._nominal_detector_groups() == compiled.parity_check_group
 
 
 @pytest.mark.parametrize("support", [{2}, {9}])
@@ -214,34 +214,28 @@ def test_retained_pauli_feedback_is_executed_by_stim_instead_of_expanding_annota
         graph.assign_meas_basis(node, AxisMeasBasis(Axis.Z, Sign.PLUS))
     original = Feedforward({0: {1}, 1: {2}}, {}, parity_check_group=[{0, 2}], logical_observables={0: {0, 2}})
     pattern = qompile(graph, original)
-    circuit = stim.Circuit(stim_compile(pattern, backpropagate=False))
+    circuit = stim.Circuit(stim_compile(pattern))
+    assert circuit == stim.Circuit(stim_compile(pattern, backpropagate=False))
 
     assert str(circuit).count("CX rec[-1]") == 2
     detector = next(op for op in circuit if op.name == "DETECTOR")
     assert isinstance(detector, stim.CircuitInstruction)
     assert {target.value for target in detector.targets_copy()} == {-3, -1}
-    compiled_circuit = stim.Circuit(stim_compile(qompile(graph, original.backpropagate(graph)), backpropagate=False))
-    with pytest.warns(DeprecationWarning, match="backpropagate=True.*backpropagate=False") as implicit:
-        legacy_circuit = stim.Circuit(stim_compile(pattern))
-    with pytest.warns(DeprecationWarning, match="backpropagate=True.*backpropagate=False") as explicit:
-        assert legacy_circuit == stim.Circuit(stim_compile(pattern, backpropagate=True))
-    for recorded in (implicit, explicit):
-        assert len(recorded) == 1
-        assert recorded[0].filename == __file__
-    assert all("rec[" not in str(op) for op in legacy_circuit if op.name in {"CX", "CZ"})
-    legacy_detector = next(op for op in legacy_circuit if op.name == "DETECTOR")
-    assert isinstance(legacy_detector, stim.CircuitInstruction)
-    assert {target.value for target in legacy_detector.targets_copy()} == {-2, -1}
-    legacy_observable = next(op for op in legacy_circuit if op.name == "OBSERVABLE_INCLUDE")
-    assert isinstance(legacy_observable, stim.CircuitInstruction)
-    assert {target.value for target in legacy_observable.targets_copy()} == {-2, -1}
+    observable = next(op for op in circuit if op.name == "OBSERVABLE_INCLUDE")
+    assert isinstance(observable, stim.CircuitInstruction)
+    assert {target.value for target in observable.targets_copy()} == {-3, -1}
+
+    compiled_circuit = stim.Circuit(stim_compile(qompile(graph, original.backpropagate(graph))))
+    assert all("rec[" not in str(op) for op in compiled_circuit if op.name in {"CX", "CZ"})
+    for name in ("DETECTOR", "OBSERVABLE_INCLUDE"):
+        instruction = next(op for op in compiled_circuit if op.name == name)
+        assert isinstance(instruction, stim.CircuitInstruction)
+        assert {target.value for target in instruction.targets_copy()} == {-2, -1}
     # A random Z readout on qubit 0 is copied through the two |0> targets.
     assert circuit.has_flow(stim.Flow("1 -> rec[-3] xor rec[-1]"))
     assert compiled_circuit.has_flow(stim.Flow("1 -> rec[-2] xor rec[-1]"))
-    assert legacy_circuit.has_flow(stim.Flow("1 -> rec[-2] xor rec[-1]"))
     assert circuit.detector_error_model().num_detectors == 1
     assert compiled_circuit.detector_error_model().num_detectors == 1
-    assert legacy_circuit.detector_error_model().num_detectors == 1
     assert pattern.frame.parity_check_group == [{0, 2}]
     assert pattern.frame.logical_observables == {0: {0, 2}}
 
@@ -255,7 +249,7 @@ def test_stim_executes_retained_feedback_on_a_quantum_output() -> None:
     graph.assign_meas_basis(source, AxisMeasBasis(Axis.Z, Sign.PLUS))
     compiled = Feedforward({source: {output}}, {}).backpropagate(graph)
 
-    circuit = stim.Circuit(stim_compile(qompile(graph, compiled), backpropagate=False))
+    circuit = stim.Circuit(stim_compile(qompile(graph, compiled)))
 
     assert compiled.xflow == {source: {output}}
     assert circuit.has_flow(stim.Flow("1 -> Z1 xor rec[-1]"))

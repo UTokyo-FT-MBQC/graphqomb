@@ -133,17 +133,10 @@ def test_dataclass_replace_rejects_removed_frame_keywords(graph: GraphState, nam
         )
 
 
-def test_frame_compilation_warns_at_call_site(graph: GraphState) -> None:
-    frame = PauliFrame(graph, {}, {0: {1}}, parity_check_group=[{1}], logical_observables={0: {1}})
-    with pytest.warns(DeprecationWarning, match="detector_groups.*Feedforward.backpropagate") as detectors:
-        assert frame.detector_groups() == [{0, 1}]
-    with pytest.warns(DeprecationWarning, match="logical_observable_groups.*Feedforward.backpropagate") as observables:
-        assert frame.logical_observable_groups() == {0: {0, 1}}
-    with pytest.warns(DeprecationWarning, match="logical_observables_group.*Feedforward.backpropagate") as single:
-        assert frame.logical_observables_group({1}) == {0, 1}
-    for recorded in (detectors, observables, single):
-        assert len(recorded) == 1
-        assert recorded[0].filename == __file__
+@pytest.mark.parametrize("frame_type", [PauliFrame, CliffordFrame])
+@pytest.mark.parametrize("method", ["detector_groups", "logical_observable_groups", "logical_observables_group"])
+def test_frame_compilation_methods_are_removed(frame_type: type[PauliFrame], method: str) -> None:
+    assert not hasattr(frame_type, method)
 
 
 def test_detector_diagnostics_do_not_warn(graph: GraphState) -> None:
@@ -271,7 +264,7 @@ def test_pauli_and_clifford_frames_agree_on_pauli_operations(graph: GraphState) 
         assert frame.z_pauli == {0: False, 1: False, 2: True}
         assert frame.children(0) == {1, 2}
         assert frame.parents(1) == {0}
-        assert frame.detector_groups() == [{1}]
+        assert frame.parity_check_group == [{1}]
         assert frame.feedforward.backpropagate(graph).logical_observables == {0: {1}}
     pauli, clifford = frames
     assert pauli.detector_stabilizers() == clifford.detector_stabilizers()
@@ -332,7 +325,7 @@ def test_clifford_dependent_chain_checks_indirect_influence(graph: GraphState) -
     graph.assign_meas_basis(2, AxisMeasBasis(Axis.X, Sign.PLUS))
     frame = CliffordFrame(graph, {}, {1: {2}}, parity_check_group=[{2}], cflow={0: {1: ca.S}})
     with pytest.raises(NotImplementedError, match="Node 1 is subject to Clifford feedforward"):
-        frame.detector_groups()
+        frame.detector_determinism()
 
 
 @pytest.mark.parametrize("frame_type", [PauliFrame, CliffordFrame])
