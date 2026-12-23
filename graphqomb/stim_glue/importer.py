@@ -522,43 +522,16 @@ def stim_circuit_to_ir(  # ruff:ignore[too-many-arguments]
     merge_safe_ticks: bool = False,
     optimize_wire_teleportations: bool = False,
 ) -> StimImportIR:
-    """Import a supported Stim circuit without constructing or solving a scheduler.
+    """Import a Stim circuit before scheduling.
 
-    Input semantics and graph-building options match `stim_circuit_to_pattern`.
-    Inspect the graph and source mappings before assigning a schedule through
-    `StimImportIR.make_scheduler` and lowering with `StimImportIR.to_pattern`.
-
-    Parameters
-    ----------
-    circuit : ``stim.Circuit``
-        Supported Stim circuit; noise is removed during import.
-    coord_dims : `int`, optional
-        Number of source coordinate dimensions, 2 or 3, by default 2.
-    y_foliation : `YFoliation`, optional
-        Graph construction for Y products, by default ``YFoliation.TYPE_I``.
-    mpp_ancilla : {"single", "cat"}, optional
-        Ancilla of each MPP product. ``"single"`` couples one ancilla to every
-        data leg. ``"cat"`` splits the ancilla of a product with at least three
-        legs into a ring of X-measured cat nodes, one per leg, and adds the
-        closing connector as a parity check tagged `CAT_FLAG_TAG`, so that a
-        single ancilla fault reaches at most one data wire or is flagged.
-        The instruction tags ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]``
-        override it for the products of one instruction. A tag such as
-        ``gq1.path|6=0,2|7=1,3`` assigns zero-based factor positions to
-        separate ancillas along an open path without a flag. The same
-        assignment applies independently to each product of the instruction.
-        By default ``"single"``.
-    merge_safe_ticks : `bool`, optional
-        Merge TICK blocks when their removal preserves import semantics.
-    optimize_wire_teleportations : `bool`, optional
-        Cancel consecutive Hadamard teleportations on the composed graph,
-        including across TICK and MPP boundaries. Off by default.
+    The input and graph options follow `stim_circuit_to_pattern`. Use
+    `StimImportIR.make_scheduler` and `StimImportIR.to_pattern` to supply
+    a custom schedule.
 
     Returns
     -------
     `StimImportIR`
-        Graph, feedforward with detector and observable annotations, source
-        mappings, and additional injection measurement dependencies.
+        Resource graph, feedforward, and source mappings.
     """
     return _import_circuit_ir(
         circuit,
@@ -583,17 +556,12 @@ def stim_file_to_pattern(  # ruff:ignore[too-many-arguments]
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
-    """Import a supported Stim file into a GraphQOMB pattern.
-
-    When merge_safe_ticks is true, the importer drops TICK boundaries whose
-    removal preserves import semantics. Use order_mpp_legs to follow each
-    ancilla's data leg order. See `stim_circuit_to_pattern` for scheduling
-    options and MPP path tags.
+    """Import a Stim file with the options of `stim_circuit_to_pattern`.
 
     Returns
     -------
     `StimImportResult`
-        Imported pattern, qubit mapping, and MPP extraction metadata.
+        Scheduled pattern and source mappings.
     """
     return stim_text_to_pattern(
         Path(path).read_text(encoding="utf-8"),
@@ -622,17 +590,12 @@ def stim_text_to_pattern(  # ruff:ignore[too-many-arguments]
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
-    """Import supported Stim text into a GraphQOMB pattern.
-
-    When merge_safe_ticks is true, the importer drops TICK boundaries whose
-    removal preserves import semantics. Use order_mpp_legs to follow each
-    ancilla's data leg order. See `stim_circuit_to_pattern` for scheduling
-    options and MPP path tags.
+    """Import Stim text with the options of `stim_circuit_to_pattern`.
 
     Returns
     -------
     `StimImportResult`
-        Imported pattern, qubit mapping, and MPP extraction metadata.
+        Scheduled pattern and source mappings.
     """
     return stim_circuit_to_pattern(
         stim.Circuit(text),
@@ -661,125 +624,55 @@ def stim_circuit_to_pattern(  # ruff:ignore[too-many-arguments]
     schedule_config: ScheduleConfig | None = None,
     schedule_timeout: int = 60,
 ) -> StimImportResult:
-    """Import a supported Stim circuit into a GraphQOMB pattern.
+    """Import a Stim circuit and schedule the resulting MBQC pattern.
 
-    schedule_config controls how the imported pattern is scheduled: when
-    given, a `graphqomb.scheduler.core.Scheduler` is built from the imported
-    graph and flows, solved with that configuration (schedule_timeout
-    bounds the CP-SAT solve time in seconds), and passed to
-    `graphqomb.qompiler.qompile`; when `None`, the default greedy strategy is
-    used. To inspect or transform the IR before scheduling, use `stim_circuit_to_ir`.
-    schedule_strategy is retained for compatibility and does not affect scheduling.
-
-    The importer supports initial Pauli resets, Clifford unitary blocks, and
-    Pauli measurement blocks. Inputs without an explicit reset start in the
-    positive Z eigenstate (``|0>``), matching Stim's default initialization.
-    Stim ``R``, ``RX``, and ``RY`` instructions are
-    imported as positive Z-, X-, and Y-eigenstate input initialization,
-    respectively, when they occur before any other quantum operation on the
-    target qubit. Adjacent Clifford gates are folded into those initial Pauli
-    states when possible. Stim noise instructions and measurement-error
-    probabilities are omitted because circuit-level noise is outside the
-    GraphQOMB import model. Measurement-record-controlled Pauli gates are
-    imported as X/Z correction-flow entries at their circuit positions; an X or
-    Y feedback additionally contributes Z corrections on the neighbors its
-    target becomes entangled with after the feedback position, so deferred
-    frame-based application matches the circuit-position semantics.
-
-    Unitary gates may share a TICK block with Pauli measurements. Single-qubit
-    Cliffords ahead of a measurement are folded into the measurement basis
-    when the measured qubit is never used again; any remaining mixed block is
-    split into internal unitary, measurement, and feedback layers that
-    preserve the original instruction order. Quantum graph operations advance
-    z; terminal readouts and record-controlled Pauli feedback introduce no
-    extra graph layers on continuing wires.
-
-    A Stim qubit may be used again after a direct single-qubit measurement.
-    The importer issues a fresh internal qubit index for the post-measurement
-    wire: a new node is placed at the qubit's XY coordinates on the next z
-    layer, initialized in the positive eigenstate of the measurement axis, and
-    the measurement outcome conditions the continuation through the pattern's
-    correction flows. Measure-reset gates (``MR``, ``MRX``, ``MRY``) work the
-    same way except that the reset re-prepares the positive eigenstate
-    unconditionally, so the continuation carries no outcome correction. Reuse
-    after an inverted plain measurement target (``M !q``) is not supported
-    because negative-eigenstate initialization cannot be represented; an
-    inverted measure-reset target may be reused since the reset discards the
-    outcome. Reuse is decided on the normalized circuit: single-qubit
-    Cliffords after a measurement that cancel to the identity during per-block
-    optimization do not count as later use, so the measured wire ends and the
-    pattern has one output fewer than the raw instruction stream suggests.
-
-    A qubit may also be re-initialized with an explicit mid-circuit ``R``,
-    ``RX``, or ``RY``. The importer splits each reset-started lifetime onto a
-    fresh internal qubit index: the new wire starts at the qubit's XY
-    coordinates on the next z layer in the positive eigenstate of the reset
-    axis, with no outcome conditioning because the reset discards the previous
-    state. A wire that was not consumed by a direct measurement before the
-    reset remains a pattern output; leaving it coherent and untouched is
-    channel-equivalent to Stim's trace-out reset on every recorded
-    measurement, provided that discarded output is traced out rather than read.
-    qubit_to_stim maps the fresh indices back to the original Stim qubit
-    id, and stim_to_final_qubit selects the live one among them.
-
-    ``DETECTOR`` instruction tags are preserved: each imported detector's tag
-    is carried into pattern.frame.parity_check_tags (aligned with
-    parity_check_group) and re-emitted by
-    `graphqomb.stim_glue.compiler.stim_compile`, so post-selection flag
-    detectors (``DETECTOR[type=flag]``) survive the import/export round trip.
-
-    By default TICK boundaries are optimization barriers: gates in different TICK blocks
-    are never cancelled against each other or folded into an adjacent
-    reset or measurement, so a finely ticked circuit can import to a much
-    larger graph than the same instructions in fewer blocks. When
-    merge_safe_ticks is true, the importer drops every TICK whose removal
-    cannot change the imported semantics before analyzing the circuit. Because
-    per-qubit instruction order and measurement-record order survive block
-    normalization, the only TICKs kept are those separating two blocks that
-    both contain Pauli-product measurements, preserving the per-block product
-    grouping (one `StimMppExtraction` per block, block-level commutation
-    validation, and the block's foliation structure). Node coordinates come
-    out z-compressed because merged blocks share layers.
-
-    With optimize_wire_teleportations enabled, the importer cancels pairs
-    of Hadamard teleportations after graph composition, even across
-    TICK boundaries. This leaves MPP blocks separate and keeps the coordinates
-    of surviving nodes. Recompute schedules and noise studies for this graph.
-
-    Each reset lifetime also gets its own Stim qubit id internally, and the
-    mpp_extractions metadata (supports, stim_to_column, and
-    column_to_stim) reports the lifetime that an ``MPP`` product actually
-    measured, so a qubit measured before and after a reset occupies a distinct
-    column in each block. wire_to_stim maps those ids back to the original
-    circuit ids.
-
-    mpp_ancilla selects the ancilla of each ``MPP`` product. With ``"cat"``,
-    a product with at least three data legs is measured through a ring of
-    X-measured cat nodes, one per leg, and the closing connector of the ring is
-    appended to the parity checks with the tag `CAT_FLAG_TAG`. A single fault
-    on the ancilla side then reaches at most one data wire or flips a flag.
-    Source detectors keep their indices; see `stim_circuit_to_ir`. The tags
-    ``MPP[ancilla=cat]`` and ``MPP[ancilla=single]`` override mpp_ancilla for
-    the products of one instruction.
-
-    ``MPP[gq1.path|6=0,2|7=1,3]`` splits a four-factor product between two
-    ancillas on an open path. The result lists all legs in target order.
-    Pass ``order_mpp_legs=True`` to entangle each ancilla's legs in its
-    tagged order, or in target order for a single ancilla. This leaves
-    connector edges, edges on different ancillas and data wires unordered.
-    For custom chains use `StimImportIR.make_scheduler` and
-    `Scheduler.order_entanglement`.
+    Parameters
+    ----------
+    circuit : ``stim.Circuit``
+        Clifford circuit with Pauli resets, measurements, and feedback.
+        Import discards :ref:`circuit noise <stim-import-noise>` and
+        measurement error probabilities.
+    coord_dims : {2, 3}, optional
+        Number of components to read from each supplied ``QUBIT_COORDS``.
+        The importer uses the first two for XY placement and computes ``z``.
+    schedule_strategy : `CircuitScheduleStrategy`, optional
+        Accepted for compatibility only. Use ``schedule_config`` to select a strategy.
+    y_foliation : `YFoliation`, optional
+        Graph construction for Pauli products containing Y factors.
+    mpp_ancilla : {"single", "cat"}, optional
+        ``"single"`` uses one ancilla per product. ``"cat"`` uses a
+        :ref:`cat ring <stim-cat-rings>` for products with at least three
+        legs. Instruction tags override this choice and can specify an
+        :ref:`open path <stim-ancilla-paths>`.
+    merge_safe_ticks : `bool`, optional
+        :ref:`Merge TICK blocks <stim-merge-ticks>` for gate optimization
+        while keeping MPP blocks separate.
+    optimize_wire_teleportations : `bool`, optional
+        :ref:`Cancel Hadamard pairs <stim-hadamard-pairs>` on the graph,
+        even across MPP blocks.
+    order_mpp_legs : `bool`, optional
+        Enforce :ref:`entanglement order <stim-leg-order>` independently on
+        each ancilla, using MPP target order or the order in its path tag.
+    schedule_config : `ScheduleConfig` | `None`, optional
+        Scheduler settings. `None` selects greedy ``MINIMIZE_TIME``.
+    schedule_timeout : `int`, optional
+        CP-SAT time limit in seconds. Greedy scheduling ignores this limit.
 
     Returns
     -------
     `StimImportResult`
-        Imported pattern, qubit mapping, and MPP extraction metadata.
+        Scheduled pattern, source mappings, and MPP extraction metadata.
+        After a :ref:`mid-circuit reset <stim-wire-reuse>`, use
+        ``stim_to_final_qubit`` to identify the live wire.
 
     Raises
     ------
     ValueError
-        If the circuit uses unsupported instructions or invalid coordinates,
-        or if schedule_config is given and no schedule is found.
+        If the circuit or options are unsupported or scheduling fails.
+
+    See Also
+    --------
+    stim_circuit_to_ir : Inspect or modify the imported graph before scheduling.
     """  # ruff:ignore[docstring-extraneous-exception]
     _validate_schedule_strategy(schedule_strategy)
     return _schedule_and_lower(

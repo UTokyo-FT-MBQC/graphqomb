@@ -7,16 +7,22 @@ Install the optional Stim integration before importing this module:
 
    uv add "graphqomb[stim]"
 
-The circuit importer converts supported Stim circuits into GraphQOMB
-measurement patterns. It accepts initial Pauli resets, Clifford unitary blocks,
-and Pauli measurement blocks separated by ``TICK``. The supported Pauli
-measurement instructions are ``M``/``MZ``, ``MX``, ``MY``, ``MXX``, ``MYY``,
-``MZZ``, and ``MPP``.
+Use :func:`~graphqomb.stim_glue.importer.stim_circuit_to_pattern` to convert
+a Stim circuit into a scheduled measurement pattern. The importer also
+accepts :func:`text <graphqomb.stim_glue.importer.stim_text_to_pattern>`
+and :func:`files <graphqomb.stim_glue.importer.stim_file_to_pattern>`.
+See `Noise policy`_ before importing a noisy circuit.
 
-``StimImportResult.record_to_node`` maps absolute source measurement-record
-indices to graph measurement nodes, enabling external conditional-Clifford
-feedforward to use source record identities after import. Records removed as
-deterministic zero padding have no graph node and are omitted from the mapping.
+.. code-block:: python
+
+   import stim
+
+   from graphqomb.qeccode import YFoliation
+   from graphqomb.stim_glue import stim_circuit_to_pattern
+
+   circuit = stim.Circuit("RY 0 1\nMYY 0 1\nDETECTOR rec[-1]")
+   result = stim_circuit_to_pattern(circuit, y_foliation=YFoliation.TYPE_II)
+   pattern = result.pattern
 
 Import before scheduling
 ------------------------
@@ -34,8 +40,6 @@ Use ``ir.make_scheduler()`` to construct an unsolved scheduler. Inspect
 times, then call ``manual_schedule`` or ``solve_schedule``. Lower with
 ``ir.to_pattern(scheduler)`` to obtain a ``StimImportResult``. Lowering delegates
 schedule validation to ``qompile`` and checks that the scheduler uses the IR's graph.
-The existing ``*_to_pattern`` entry points perform these steps using the
-requested configuration or the default greedy ``MINIMIZE_TIME`` strategy.
 
 .. code-block:: python
 
@@ -70,6 +74,10 @@ those supports.
 Graph construction
 ------------------
 
+Gates, measurements and feedback can share a ``TICK`` block. The importer
+separates them into layers while preserving the operation order on each
+qubit and the order of measurement records.
+
 Every unitary block is normalized by :mod:`graphqomb.stim_glue.transpiler` to the four
 Clifford ``J(angle)`` gates (``H = J(0)``, ``HS = J(pi/2)``, ``HZ = J(pi)``,
 ``HS_DAG = J(-pi/2)``, corresponding to X+/Y-/X-/Y+ measurements) plus ``CZ``
@@ -87,6 +95,35 @@ For closed syndrome-extraction windows, first apply :doc:`round_rewriter`
 and pass its ``result.circuit`` to this importer. Record references already
 include any readout permutation; Pauli feedback follows the ordinary
 ``xflow``/``zflow`` import path.
+
+.. _stim-merge-ticks:
+
+Merging TICK blocks
+-------------------
+
+By default, ``TICK`` separates blocks of gates that the importer optimizes
+independently. With ``merge_safe_ticks=True``, gates can cancel across
+these boundaries or fold into adjacent resets and measurements. For
+example, the two Hadamards in the following circuit cancel, reducing the
+graph from three nodes to one.
+
+.. code-block:: text
+
+   R 0
+   TICK
+   H 0
+   TICK
+   H 0
+   TICK
+   M 0
+
+The importer keeps a boundary whenever merging would combine two blocks
+that both contain Pauli products. This keeps successive extractions
+separate, so ``MPP X0`` and ``MPP Z0`` separated by a ``TICK`` remain valid
+even though they anticommute. Merging can reduce the graph's depth and
+change its ``z`` coordinates.
+
+.. _stim-hadamard-pairs:
 
 Cancelling Hadamard pairs
 -------------------------
@@ -156,35 +193,25 @@ Stim canonicalizes the Z-axis aliases internally, so the importer accepts both
 ``M`` and ``MZ`` for Z measurement and both ``R`` and ``RZ`` for Z reset. Stim
 export uses ``MZ`` for Z measurement and ``R`` for Z reset.
 
-A mid-circuit reset starts a new wire on a fresh internal qubit index: the
-reset and every later operation on that Stim qubit continue on the new wire,
-which is initialized in the positive eigenstate of the reset axis at the
-qubit's XY coordinates on the next ``z`` layer. The reset discards the
-previous state, so the new wire carries no outcome conditioning; when several
-resets act on the qubit before its next quantum use, the last reset determines
-the axis. A replaced wire that was not consumed by a direct measurement
-remains a pattern output, which is channel-equivalent to the trace-out reset
-on every recorded measurement. Combined measurement-reset instructions
-(``MR``/``MRZ``, ``MRX``, and ``MRY``) are imported as a direct measurement
-whose continuation re-prepares the measured axis eigenstate unconditionally.
+.. _stim-wire-reuse:
 
-``StimImportResult.qubit_to_stim`` maps every fresh index back to the original
-Stim qubit id. Because that mapping is many-to-one for a reset qubit,
-``stim_to_final_qubit`` gives the index of its last lifetime; the earlier
-indices are discarded history. Equivalence to the source circuit is equivalence
-of the recorded measurements, not of the pattern's output channel: a replaced
-live wire is a purification of Stim's trace-out reset, so a caller that reads
-every pattern output must trace out the outputs that are not named by
-``stim_to_final_qubit``.
+Mid-circuit resets and qubit reuse
+----------------------------------
 
-Internally each reset lifetime also receives its own Stim qubit id, and the
-``StimMppExtraction`` metadata of an MPP block (``supports``,
-``stim_to_column``, and ``column_to_stim``) reports the lifetime that each
-product measured. A qubit measured before and after a reset therefore occupies
-a different column in each block, and the same physical qubit may carry
-different ids across blocks. ``StimImportResult.wire_to_stim`` maps every such
-id back to the original circuit id; it is the identity for qubits that are
-never reset mid-circuit.
+A mid-circuit reset starts a fresh wire at the same XY position on the
+next ``z`` layer. The last reset before the next quantum operation sets the
+wire's initial state. A measure-reset instruction (``MR``/``MRZ``, ``MRX``, or
+``MRY``) also records the measurement outcome. The new wire starts in the
+positive eigenstate of the reset axis regardless of that outcome.
+
+If the old wire was still live at the reset, it remains a pattern output.
+To recover the state of the Stim circuit, keep only the outputs named by
+``result.stim_to_final_qubit`` and trace out the discarded wires. Recorded
+measurements already agree with the source circuit.
+
+When comparing MPP supports across a reset, use ``result.wire_to_stim``
+to recover the original qubit ids. Each reset lifetime has its own wire
+id in ``supports``, ``stim_to_column``, and ``column_to_stim``.
 
 Within one optimization block, single-qubit Cliffords preceding a terminal
 measurement are absorbed into its signed Pauli basis when its post-state is
@@ -193,17 +220,23 @@ not reused. For example, ``H 0; M 0`` becomes ``MX 0``, and
 ``TICK`` barriers and measurements whose qubits are reused limit this folding;
 the latter must preserve the post-measurement state.
 
-Single-qubit measurements assign an ``AxisMeasBasis`` directly to the measured
-data-lane endpoint without replacing that node or its coordinate. They do not
-create an ``MPP`` extraction or an ancillary parity measurement node. Inverted
-single-qubit measurement targets select the minus sign of that node's basis. A
-direct single-qubit measurement ends that wire: a later quantum operation on
-the same qubit continues on a fresh internal qubit index initialized in the
-positive eigenstate of the measurement axis and conditioned on the outcome
-through the correction flows. Reuse after an inverted plain target (``M !q``)
-is rejected because negative-eigenstate initialization cannot be represented,
-while an inverted measure-reset target may be reused because the reset
-discards the outcome.
+Single-qubit measurements (``M``, ``MX``, ``MY``) set the ``AxisMeasBasis`` of
+the existing wire endpoint. They require no ancilla or MPP extraction.
+An inverted target selects the negative sign of the basis.
+
+When a later operation reuses the measured qubit without a reset, the
+importer starts a fresh wire in the positive eigenstate of the measurement
+axis. Corrections conditioned on the outcome restore the post-measurement
+state. The importer rejects reuse after ``M !q`` because it cannot initialize
+the negative eigenstate. An inverted measure-reset target allows reuse
+because the reset discards the previous state.
+
+The importer checks for reuse after gate optimization. If the only later
+operations on that qubit are two Hadamards in the same block, they cancel
+and the importer creates no continuation wire.
+
+Qubit coordinates
+-----------------
 
 The first two components of ``QUBIT_COORDS`` are used as the fixed spatial
 ``(x, y)`` position of each data lane. The importer supplies the temporal ``z``
@@ -225,15 +258,6 @@ Terminal single-qubit readouts and classical Pauli feedback introduce no new
 graph layers on continuing wires. Only measurements followed by quantum reuse
 need a continuation node on a new layer. Resource Z coordinates describe graph
 placement; execution times are stored independently in the pattern schedule.
-
-Two-qubit measurements are parity measurements and are lowered to equivalent
-unsigned ``MPP`` products. Inverted targets in ``MXX``, ``MYY``, and ``MZZ``
-are rejected by the importer and retained unchanged by ``rewrite_syndrome_rounds``.
-Express these measurements as signed ``MPP`` products before import; for example,
-replace ``MXX !0 1`` with ``MPP !X0*X1``. Signed ``MPP`` is supported: its
-product sign changes the ancilla measurement basis. The Type-I Y construction also contributes its
-own phase correction. Extraction ``supports`` and check matrices describe
-unsigned support; the pattern retains the measurement sign.
 
 Classical Pauli feedback
 ------------------------
@@ -266,14 +290,24 @@ single-qubit measurement. Direct measurements are imported as measured output
 nodes, which are scheduled like ordinary measurements, so the controlling
 readout is always measured before any node that depends on its correction.
 
-All ``MPP`` instructions within each feedback-free portion of one ``TICK``
-block are represented by one combined extraction and are validated to commute.
-Anticommuting products in the same portion are rejected. Within a combined
-block, local stabilizer interactions are ordered ``Z -> Y -> X`` on each
-shared data qubit. If an odd number of shared-data-qubit pairs reverse the
-order of the same two stabilizers, the graph-state builder adds the required CZ
-edge between their ancillas. This rule is applied automatically for both Type
-I and Type II circuit foliation.
+Pauli product measurements
+--------------------------
+
+The importer converts ``MXX``, ``MYY``, and ``MZZ`` to unsigned ``MPP``
+products. It rejects inverted targets in these three instructions, which
+``rewrite_syndrome_rounds`` leaves unchanged. Express such measurements as
+signed products before import. For example, replace ``MXX !0 1`` with
+``MPP !X0*X1``. The product sign changes the ancilla measurement basis.
+The Type I Y construction also contributes its own phase correction.
+Extraction ``supports`` and check matrices describe unsigned support.
+The pattern retains the measurement sign.
+
+The importer combines the products of each measurement layer into one
+extraction and checks that they commute. Use ``TICK`` to separate
+anticommuting measurements. The :doc:`graph-state builder </qeccode>`
+determines which ancillas need an extra CZ edge and how Y factors
+couple to data. Pass ``y_foliation=YFoliation.TYPE_II`` for the three-layer
+Y construction.
 
 The graph-generated X-correction flow follows the data wires and, for an
 ancilla path or cat ring, the wire through its ancillas and connectors.
@@ -284,18 +318,16 @@ classical X/Y/Z feedback into the two correction maps, including the
 deferred-X compensation described above; a feedback entry never adopts the
 full odd-neighbor rule, only the neighbors entangled after its position.
 The importer simplifies redundant Pauli corrections from the internal
-ancilla wire before scheduling. Non-commuting measurements
-must be separated by ``TICK`` in the source circuit. Each unit has a distinct
-unmeasured output layer, which is composed with the next unitary or measurement
-fragment by qubit index. Pass
-``y_foliation=YFoliation.TYPE_II`` to any of the three import entry points to use
-the three-layer Y-measurement construction; Type I is the default.
+ancilla wire before scheduling.
 
 An MPP block starts at the preceding gate or MPP output layer and ends two
 ``z`` units later. Live lanes not used by that MPP block are relocated to the
 same output layer without adding nodes. Consequently, a composed output and
 the next active fragment input have the same ``z`` coordinate, and imported
 patterns do not mix 2D spatial coordinates with 3D spacetime coordinates.
+
+Records and detector tags
+-------------------------
 
 The flattened ideal circuit is normalized before measurement-record analysis.
 The original qubit inventory is retained even when a unitary block optimizes
@@ -305,6 +337,17 @@ to the identity. Records from single-qubit measurements, pair measurements,
 whole-circuit index space, and each ``StimMppExtraction`` retains the
 corresponding absolute record sets even when an annotation also references
 records outside that MPP unit.
+
+``StimImportResult.record_to_node`` maps absolute record indices to graph
+measurement nodes. Use this mapping to apply conditional Clifford gates
+based on source records. Deterministic zero padding has no graph node.
+
+The importer copies each ``DETECTOR`` tag into
+``pattern.frame.parity_check_tags`` at the index of its parity check.
+:func:`~graphqomb.stim_glue.compiler.stim_compile` restores these tags on
+export, so a decoder can still identify ``DETECTOR[type=flag]`` checks.
+
+.. _stim-cat-rings:
 
 Cat-state ancillas
 ------------------
@@ -385,6 +428,8 @@ order of its CZ gates, which the schedule decides.
 :doc:`/gallery/ftqc/color_code_cat_ancilla` computes the fault distance of a
 color-code memory experiment for both ancilla kinds and several CZ orders.
 
+.. _stim-ancilla-paths:
+
 Several ancillas for one product
 --------------------------------
 
@@ -428,6 +473,8 @@ With qubit coordinates and more than one group, the importer places each
 ancilla halfway from the original product node to the data node of the
 group's first leg. Each connector lies a third of the way from one
 ancilla to the next.
+
+.. _stim-leg-order:
 
 Entanglement order
 ------------------
@@ -547,35 +594,16 @@ schedule whose entanglement times do not follow the order.
 By default ``order_mpp_legs=False``. The result keeps the IR's
 ``mpp_legs``, ``mpp_ancilla_paths`` and ``mpp_cat_rings`` under either setting.
 
+.. _stim-import-noise:
+
 Noise policy
 ------------
 
-Circuit-level Stim noise is intentionally not imported. GraphQOMB applies
-noise to the compiled MBQC pattern through its own noise-model API, where
-preparation, entanglement, measurement, and idle events differ from the source
-circuit operations.
-
-Pure noise instructions are omitted during import. Error probabilities attached
-to Pauli measurements are also omitted while retaining the ideal measurement.
-Heralded noise records are retained as ideal zero-valued record positions so
-that later ``DETECTOR`` and ``OBSERVABLE_INCLUDE`` references remain aligned.
-
-.. code-block:: python
-
-   from graphqomb.qeccode import YFoliation
-   from graphqomb.stim_glue.importer import stim_text_to_pattern
-
-   result = stim_text_to_pattern(
-       """
-       RY 0
-       R 1 2
-       MX 0
-       MYY 1 2
-       DETECTOR rec[-2] rec[-1]
-       """,
-       y_foliation=YFoliation.TYPE_II,
-   )
-   pattern = result.pattern
+The importer removes noise instructions and measurement error probabilities.
+It retains heralded noise records as zeros to keep later ``DETECTOR`` and
+``OBSERVABLE_INCLUDE`` references aligned. Apply a :doc:`noise model </noise_model>`
+to the compiled pattern so that errors follow its preparation, entanglement,
+measurement, and idle events.
 
 API reference
 -------------
