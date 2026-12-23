@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
 ### Added
 
 - **Multiple ancillas per MPP product**. `MPP[gq1.path|6=0,2|7=1,3]` distributes the four factors of a product over two ancillas joined by an X-measured connector. Each product gets a separate open path without a flag check. `mpp_ancilla_paths` maps each tagged record to its labels, nodes, connectors and ordered leg indices. Pass `order_mpp_legs=True` to a Stim or Clifford+T pattern importer or to `ir.make_scheduler()` to order the legs of each path ancilla as tagged and single-ancilla legs in target order.
