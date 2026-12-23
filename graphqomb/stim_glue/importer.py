@@ -291,6 +291,20 @@ class StimImportIR:
         return scheduler
 
     def _leg_chains(self) -> Iterator[tuple[tuple[int, int], ...]]:
+        """Yield the data edges to entangle in order on each MPP ancilla.
+
+        The order of contacts on one ancilla affects which data qubits a
+        fault can reach. A separate chain per ancilla preserves that order
+        while letting the scheduler interleave contacts on other ancillas.
+        A single leg imposes no ordering constraint, so full cat rings
+        contribute no chains.
+
+        Yields
+        ------
+        tuple
+            Edges in MPP target order for a single ancilla or in the order
+            listed for one ancilla in a path tag.
+        """
         for record, legs in self.mpp_legs.items():
             path = self.mpp_ancilla_paths.get(record)
             if path is not None:
@@ -2105,7 +2119,12 @@ def _mpp_fragment(
 
 
 def _parse_ancilla_path(tag: str) -> dict[int, tuple[int, ...]]:
-    """Parse product-local labels and zero-based positions in path order.
+    """Read ancilla labels and zero-based factor positions from a ``gq1.path`` tag.
+
+    In ``gq1.path|6=2,0|7=1``, ancilla 6 comes first on the path and
+    touches factor 2 before factor 0. The label is local to each product.
+    One Stim instruction can apply this tag to several products of different
+    lengths, so `_path_leg_indices` checks coverage for each product separately.
 
     Returns
     -------
@@ -2137,12 +2156,17 @@ def _parse_ancilla_path(tag: str) -> dict[int, tuple[int, ...]]:
 def _path_leg_indices(
     groups: Mapping[int, tuple[int, ...]], support: PauliSupport, foliation: YFoliation
 ) -> dict[int, tuple[int, ...]]:
-    """Translate factor positions into indices in the flattened target-order leg list.
+    """Validate one product's factor assignment and map it to indices in ``mpp_legs``.
+
+    The tag counts Pauli factors, but a Type I Y factor contributes two
+    graph edges. Expanding each factor before applying the tagged order
+    keeps its Z and X legs together on one ancilla and accounts for the
+    shift in all subsequent leg indices.
 
     Returns
     -------
     dict
-        Ordered leg indices for each ancilla, keeping both Type I Y legs together.
+        Ordered leg indices for each ancilla label.
 
     Raises
     ------
@@ -2261,7 +2285,13 @@ def _assign_mpp_legs(
     cat_rows: AbstractSet[int],
     path_rows: Mapping[int, dict[int, tuple[int, ...]]],
 ) -> None:
-    """Split product ancillas in place and index their legs by original target order."""
+    """Apply each product's ancilla layout in place and record its data edges.
+
+    A path can group nonadjacent factors or reverse their contact order.
+    Keeping ``mpp_legs`` in Stim target order lets callers trace each edge
+    back to the source product. The path stores the indices the scheduler
+    needs to recover each ancilla's contact order.
+    """
     # Each split moves only its own ancilla. Take a single coordinate snapshot for the block.
     coordinates = fragment.graph.coordinates if cat_rows or path_rows else {}
     for row, record in enumerate(record_indices):
@@ -2323,6 +2353,18 @@ def _legs_in_target_order(
 def _between(
     start: tuple[float, ...] | None, end: tuple[float, ...] | None, fraction: float
 ) -> tuple[float, ...] | None:
+    """Interpolate a position for an ancilla or connector between two nodes.
+
+    Coordinates are optional in Stim. Leaving the position unset when the
+    endpoints lack compatible coordinates lets the importer build the same
+    graph even for a circuit with only a partial layout.
+
+    Returns
+    -------
+    tuple or None
+        The point a fraction of the way from start to end, or `None` if
+        either endpoint is missing or their dimensions differ.
+    """
     if start is None or end is None or len(start) != len(end):
         return None
     return tuple(s + fraction * (e - s) for s, e in zip(start, end, strict=True))
@@ -2339,11 +2381,16 @@ def _split_product_ancilla(  # ruff:ignore[too-many-arguments]
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Teleport a product ancilla along a path, optionally closing a full cat ring.
 
-    Each new X-measured ancilla carries one group of data legs. Connector i
-    joins ancillas i and i+1, giving two Hadamard steps between groups. The
-    original ancilla stays last, retaining its measurement basis, edges to
-    other products and corrected record. Only the full cat construction adds
-    a closing flag connector outside the wire flow.
+    Assign each group of data legs to one ancilla while measuring a single
+    Pauli product across all groups. An X-measured connector between
+    successive ancillas gives two Hadamard steps, so the wire carries the
+    accumulated parity into the next group in the same basis. Keeping the
+    original ancilla last preserves its measurement basis, edges to other
+    products and corrected record.
+
+    For a full cat ring, each ancilla carries one leg. The extra connector
+    closes the ring outside the wire flow so its corrected outcome can
+    flag faults. An open path has no such flag.
 
     Returns
     -------
@@ -2387,17 +2434,17 @@ def _split_product_ancilla(  # ruff:ignore[too-many-arguments]
 def _simplify_ancilla_flow(fragment: _Fragment, xflow: dict[int, set[int]], zflow: dict[int, set[int]]) -> None:
     r"""Remove redundant corrections on open ancilla paths and full cat rings.
 
-    The wire flow corrects X on X-measured ancillas and connectors. Such a correction does
-    nothing, but counted as a dependency it orders a cat node before the data
-    node of the next leg. For an X-leg cat node followed by a Z leg this
-    closes a cycle with the data wires, as for the products ``X0*Z1*Z2`` and
-    ``X1*Z0*Z3``. `pauli_simplification` removes these corrections. The ring
-    then orders its measurements only where an outcome flips a later one:
-    :math:`a_i` before :math:`a_{i+1}`, and :math:`c_i` before
-    :math:`c_{i+1}` and the data node of leg :math:`i+1`.
+    An X correction on an X-measured ancilla or connector leaves its
+    outcome unchanged. Treating it as a dependency can force an ancilla
+    to precede the data nodes of the next group. For cat rings measuring
+    ``X0*Z1*Z2`` and ``X1*Z0*Z3``, these extra constraints form a cycle
+    with the data wires.
 
-    Only the wire-flow entries are simplified, in place. The feedforward of
-    the data wires and of the measurement records is left as it is.
+    Apply `pauli_simplification` in place only to corrections originating
+    on the ancilla wire before its final node. This preserves feedforward
+    from the product record and the data wires. For example, in a cat ring
+    ancilla :math:`a_i` still precedes :math:`a_{i+1}`, and connector
+    :math:`c_i` precedes :math:`c_{i+1}` and the data node of leg :math:`i+1`.
     """
     sources = {node for ring in fragment.cat_rings.values() for node in (*ring.cat_nodes[:-1], *ring.connectors[:-1])}
     for path in fragment.ancilla_paths.values():
