@@ -15,16 +15,16 @@ The correction frame is available as ``pattern.frame``. It is a
 
 Construct a pattern with ``Pattern(..., frame=frame)``. The fourth positional
 argument is also the frame; the following positional arguments remain input
-coordinates and input initializations. Omitting the frame or supplying multiple
-frame arguments raises ``TypeError``.
+coordinates and input initializations. Omitting the frame raises ``TypeError``.
 
 The stored dataclass field is ``frame``. Use
 ``dataclasses.replace(pattern, frame=frame)`` to replace it. The pattern remains
 a frozen dataclass.
 
-For compatibility, ``Pattern(..., pauli_frame=frame)`` and
-``Pattern(..., clifford_frame=frame)`` are still accepted, but emit
-``DeprecationWarning`` and will be removed in v0.8.0. Migrate to ``frame=``.
+.. versionchanged:: 0.8.0
+   The constructor no longer accepts ``pauli_frame=`` or ``clifford_frame=``.
+   Replace either keyword with ``frame=``.
+
 Both ``pattern.pauli_frame`` and ``pattern.clifford_frame`` are read-only
 aliases of ``pattern.frame`` and return the complete frame, including for
 Clifford patterns. These aliases are not dataclass fields; use ``frame`` for

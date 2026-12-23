@@ -301,6 +301,12 @@ def test_stim_compile_combines_measurement_flip_probabilities() -> None:
         assert math.isclose(prob, expected)
 
 
+def test_stim_compile_rejects_removed_backpropagation() -> None:
+    pattern = create_detector_pattern([""])
+    with pytest.raises(ValueError, match=r"backpropagate=True.*Feedforward\.backpropagate"):
+        stim_compile(pattern, backpropagate=True)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+
 def test_stim_compile_removed_legacy_noise_parameters() -> None:
     """Removed legacy noise parameters should no longer be accepted."""
     pattern, _, _ = create_simple_pattern_x_measurement()
@@ -334,10 +340,7 @@ def test_stim_compile_with_detectors() -> None:
 
     stim_str = stim_compile(pattern)
 
-    # Check DETECTOR instruction is present
-    assert "DETECTOR" in stim_str
-    # DETECTOR may be empty if the dependent chain resolves to empty set
-    # This is valid behavior for certain graph configurations
+    assert "DETECTOR rec[" in stim_str
 
 
 class _HeraldedNoise(NoiseModel):
@@ -434,12 +437,11 @@ def test_stim_compile_with_heralded_noise_updates_detectors() -> None:
 
     actual_meas_order, total_measurements = _parse_stim_measurements(stim_str)
 
-    check_groups = pattern.frame.detector_groups()
     expected_detectors = {
         _normalize_detector(
             f"DETECTOR {' '.join(f'rec[{actual_meas_order[check] - total_measurements}]' for check in checks)}"
         )
-        for checks in check_groups
+        for checks in parity_check_group
     }
     actual_detectors = {_normalize_detector(line) for line in stim_str.splitlines() if line.startswith("DETECTOR")}
     assert expected_detectors == actual_detectors
@@ -493,10 +495,7 @@ def test_stim_compile_with_logical_observables() -> None:
 
     stim_str = stim_compile(pattern)
 
-    # Check OBSERVABLE_INCLUDE instruction is present
-    assert "OBSERVABLE_INCLUDE(0)" in stim_str
-    # OBSERVABLE_INCLUDE may be empty if the dependent chain resolves to empty set
-    # This is valid behavior for certain graph configurations
+    assert "OBSERVABLE_INCLUDE(0) rec[" in stim_str
 
 
 def test_stim_compile_uses_logical_observables_from_qompile() -> None:
@@ -551,8 +550,8 @@ def test_stim_compile_unsupported_basis() -> None:
         stim_compile(pattern)
 
 
-def test_stim_compile_unmeasured_output_has_no_correction_commands() -> None:
-    """Unmeasured outputs should compile without terminal correction commands."""
+def test_stim_compile_emits_retained_corrections_on_unmeasured_outputs() -> None:
+    """Stim executes feedback even though the pattern stores it separately from the commands."""
     graph = GraphState()
     in_node = graph.add_node()
     out_node = graph.add_node()
@@ -572,8 +571,7 @@ def test_stim_compile_unmeasured_output_has_no_correction_commands() -> None:
 
     stim_str = stim_compile(pattern)
 
-    assert isinstance(stim_str, str)
-    assert stim_str
+    assert stim_str.endswith(f"CX rec[-1] {out_node}")
 
 
 def test_stim_compile_empty_pattern() -> None:

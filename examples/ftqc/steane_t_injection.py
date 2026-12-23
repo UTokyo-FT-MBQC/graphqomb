@@ -89,8 +89,8 @@ be represented by a fixed affine detector support, so no detector joins the
 pre-correction X syndrome directly to the first post-correction round.
 
 Backpropagation runs before lowering and preserves Clifford targets and
-their dependency ancestors. Parities are evaluated from stored pattern
-supports, without calling legacy frame-side compilation. Correction nodes
+their dependency ancestors. The simulator evaluates parities from the
+supports stored in the pattern. Correction nodes
 and their ancestors retain their feedforward, while the Clifford memory
 tail and logical readout compile into detector and observable supports.
 

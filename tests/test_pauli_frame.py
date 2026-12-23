@@ -259,20 +259,20 @@ def test_parents(simple_pauli_frame: PauliFrame, simple_nodes: list[int]) -> Non
 
 def test_nominal_detector_groups_x_axis(x_axis_pauli_frame: PauliFrame) -> None:
     """X corrections do not relabel an X measurement."""
-    assert x_axis_pauli_frame.detector_groups() == [{1}]
+    assert x_axis_pauli_frame._nominal_detector_groups() == [{1}]
 
 
 def test_nominal_detector_groups_y_axis(y_axis_pauli_frame: PauliFrame) -> None:
     """An X correction relabels a Y measurement."""
-    assert y_axis_pauli_frame.detector_groups() == [{0, 1}]
+    assert y_axis_pauli_frame._nominal_detector_groups() == [{0, 1}]
 
 
 def test_nominal_detector_groups_z_axis(z_axis_pauli_frame: PauliFrame) -> None:
     """An X correction relabels a Z measurement."""
-    assert z_axis_pauli_frame.detector_groups() == [{0, 1}]
+    assert z_axis_pauli_frame._nominal_detector_groups() == [{0, 1}]
 
 
-def test_detector_groups() -> None:
+def test_nominal_detector_groups() -> None:
     """Test detector groups generation with parity check groups."""
     graph = GraphState()
     n0 = graph.add_node()
@@ -296,7 +296,7 @@ def test_detector_groups() -> None:
     pframe = PauliFrame(graph, xflow, zflow, parity_check_group)
 
     # Get detector groups
-    groups = pframe.detector_groups()
+    groups = pframe._nominal_detector_groups()
     assert isinstance(groups, list)
     assert len(groups) == 2
     for group in groups:
@@ -559,22 +559,20 @@ def test_detector_determinism_matches_stim(edges: tuple[tuple[int, int], ...]) -
             _assert_determinism_matches_stim(edges, init_axes, meas_axes, groups)
 
 
-def test_legacy_observable_compilation_preserves_indices_and_stored_supports() -> None:
+def test_feedforward_compilation_preserves_observable_indices_and_stored_supports() -> None:
     graph = GraphState()
     for index in range(3):
         node = graph.add_node()
         graph.register_input(node, index)
         graph.assign_meas_basis(node, AxisMeasBasis(Axis.Z, Sign.PLUS))
-    frame = PauliFrame(graph, {0: {1}, 1: {2}}, {}, logical_observables={7: {2}, 3: {1}})
+    seeds = {7: {2}, 3: {1}, 5: {0, 2}}
+    frame = PauliFrame(graph, {0: {1}, 1: {2}}, {}, logical_observables=seeds)
 
-    groups = frame.logical_observable_groups()
+    groups = frame.feedforward.backpropagate(graph).logical_observables
 
-    assert groups == {7: {0, 1, 2}, 3: {0, 1}}
-    assert frame.logical_observables_group([2]) == {0, 1, 2}
-    assert frame.logical_observables_group([0, 2]) == {1, 2}
+    assert groups == {7: {0, 1, 2}, 3: {0, 1}, 5: {1, 2}}
     groups[7].clear()
-    assert frame.logical_observables == {7: {2}, 3: {1}}
-    assert frame.logical_observable_groups() == {7: {0, 1, 2}, 3: {0, 1}}
+    assert frame.logical_observables == seeds
 
 
 def test_nominal_detector_groups_diamond_cancellation() -> None:
@@ -621,7 +619,7 @@ def test_nominal_detector_groups_diamond_cancellation() -> None:
     parity_check_group = [{n3}, {n1}, {n2}]
     pframe = PauliFrame(graph, xflow, zflow, parity_check_group)
 
-    assert pframe.detector_groups() == [{n1, n2, n3}, {n0, n1}, {n0, n2}]
+    assert pframe._nominal_detector_groups() == [{n1, n2, n3}, {n0, n1}, {n0, n2}]
 
 
 def _two_group_frame_args() -> tuple[GraphState, dict[int, set[int]], dict[int, set[int]], list[set[int]]]:

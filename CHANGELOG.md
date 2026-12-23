@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
 ### Added
 
 - **Multiple ancillas per MPP product**. `MPP[gq1.path|6=0,2|7=1,3]` distributes the four factors of a product over two ancillas joined by an X-measured connector. Each product gets a separate open path without a flag check. `mpp_ancilla_paths` maps each tagged record to its labels, nodes, connectors and ordered leg indices. Pass `order_mpp_legs=True` to a Stim or Clifford+T pattern importer or to `ir.make_scheduler()` to order the legs of each path ancilla as tagged and single-ancilla legs in target order.
@@ -25,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Readout Layers of `rewrite_syndrome_rounds`**: The pass analyzes a complete layer of `M`, `MX`, and `MY` readouts, across measurement axes and instruction tags, instead of one readout instruction at a time. `M[a] 6` followed by `M[b] 7` exposes the same probes as `M 6 7`, and probes read on different axes in one layer are extracted together. A `TICK` after a readout starts a new layer. A layer that is rejected as a whole is retried with its leading readout instructions, so data qubits that are reset and read together with the probes do not prevent the extraction. A qubit that is read without a gate on another qubit after its last reset in the window is no longer a probe candidate: its reset and readout are kept, and it does not prevent the rewrite of its layer. Annotations between the readout instructions of a rewritten layer follow its retained readouts, with remapped record references.
 - **MPP Target Order of `rewrite_syndrome_rounds`**: The targets of each emitted MPP are listed in the order in which the probe interacts with the data qubits, instead of ascending qubit order. With `interacting_probes=True` the order is that in which the data qubits first share a gate with a probe of the window. The measured products are unchanged; the importer reads the target order as the leg order of `StimImportIR.mpp_legs`.
 - **Python Support**: Dropped Python 3.10 support, which reached end of life in October 2026. Now requires Python >=3.11, <3.15. Patched releases of Pillow, filelock, and soupsieve require Python 3.11 or later, so the lockfile can now move past vulnerable versions.
+
+### Removed
+
+- **Frame-side parity compilation**. Removed `PauliFrame.detector_groups()`, `logical_observable_groups()`, and `logical_observables_group()`. Call `feedforward.backpropagate(graph)` before `qompile` to compile detector and observable supports together with the correction maps. For detector diagnostics, use `detector_stabilizers()` and `detector_determinism()`.
+- **Legacy Stim export**. `stim_compile(pattern)` now writes stored detector and observable supports and executes retained Pauli feedback, including corrections on quantum outputs. This is the previous `backpropagate=False` behavior. Explicit `False` still works. Passing `backpropagate=True` raises `ValueError`. To combine feedback into parities before export, use `qompile(graph, feedforward.backpropagate(graph))`.
+- **Pattern constructor keywords**. Replace `Pattern(..., pauli_frame=frame)` and `Pattern(..., clifford_frame=frame)` with `Pattern(..., frame=frame)`. The fourth positional argument and the read-only aliases `pattern.pauli_frame` and `pattern.clifford_frame` remain available.
 
 ### Fixed
 

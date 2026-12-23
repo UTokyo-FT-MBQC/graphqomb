@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from io import StringIO
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from graphqomb._tag import escape_tag
 from graphqomb.command import TICK, E, M, N
@@ -72,14 +72,12 @@ class _StimCompiler:
         self,
         pattern: Pattern,
         *,
-        backpropagate: bool,
         emit_qubit_coords: bool,
         noise_models: Sequence[NoiseModel],
         tick_duration: float,
     ) -> None:
         self._pattern = pattern
         self._pframe = pattern.frame
-        self._backpropagate = backpropagate
         self._coord_lookup = pattern.coordinates
         self._emit_qubit_coords = emit_qubit_coords
         self._noise_models = noise_models
@@ -94,9 +92,8 @@ class _StimCompiler:
     def compile(self) -> str:
         self._emit_input_nodes()
         self._process_commands()
-        if not self._backpropagate:
-            for node in self._pattern.output_node_indices.keys() - self._meas_order.keys():
-                self._emit_pauli_corrections(node)
+        for node in self._pattern.output_node_indices.keys() - self._meas_order.keys():
+            self._emit_pauli_corrections(node)
         total = self._rec_index
         self._emit_detectors(total)
         if self._pframe.logical_observables:
@@ -104,15 +101,14 @@ class _StimCompiler:
         return self._stim_io.getvalue().strip()
 
     def _emit_detectors(self, total_measurements: int) -> None:
-        groups = self._pframe.detector_groups() if self._backpropagate else self._pframe.parity_check_group
+        groups = self._pframe.parity_check_group
         for checks, tag in zip(groups, self._pframe.parity_check_tags, strict=True):
             targets = [f"rec[{self._meas_order[c] - total_measurements}]" for c in checks]
             tag_suffix = f"[{escape_tag(tag)}]" if tag and self._emit_tags else ""
             self._stim_io.write(f"DETECTOR{tag_suffix} {' '.join(targets)}\n")
 
     def _emit_observables(self, total_measurements: int) -> None:
-        groups = self._pframe.logical_observable_groups() if self._backpropagate else self._pframe.logical_observables
-        for log_idx, group in sorted(groups.items()):
+        for log_idx, group in sorted(self._pframe.logical_observables.items()):
             targets = [f"rec[{self._meas_order[n] - total_measurements}]" for n in group]
             self._stim_io.write(f"OBSERVABLE_INCLUDE({log_idx}) {' '.join(targets)}\n")
 
@@ -209,9 +205,7 @@ class _StimCompiler:
         default_placement = default_noise_placement(event)
         self._rec_index += self._emit_noise_ops(other_ops, NoisePlacement.BEFORE, default_placement)
 
-        if not self._backpropagate:
-            self._emit_pauli_corrections(node)
-
+        self._emit_pauli_corrections(node)
         self._emit_measurement(node, meas_basis, axis, meas_flip_p)
 
         self._meas_order[node] = self._rec_index
@@ -299,7 +293,7 @@ class _StimCompiler:
 def stim_compile(
     pattern: Pattern,
     *,
-    backpropagate: bool = True,
+    backpropagate: Literal[False] = False,
     emit_qubit_coords: bool = True,
     noise_models: Sequence[NoiseModel] | None = None,
     tick_duration: float = 1.0,
@@ -310,12 +304,10 @@ def stim_compile(
     ----------
     pattern : `Pattern`
         The pattern to compile.
-    backpropagate : `bool`, optional
-        True retains legacy frame-side parity compilation and nominal Pauli
-        measurements, without executing the retained correction maps. False
-        serializes stored parity supports and executes retained Pauli feedback,
-        including corrections on quantum outputs. Defaults to True for
-        compatibility; deprecation of the legacy path is planned for v0.8.0.
+    backpropagate : `False`, optional
+        Accepted for compatibility with callers that explicitly pass False.
+        As of 0.8.0, True raises ``ValueError``. To compile parities, call
+        ``feedforward.backpropagate(graph)`` before ``qompile``.
     emit_qubit_coords : `bool`, optional
         Whether to emit QUBIT_COORDS instructions for nodes with coordinates,
         by default True.
@@ -334,9 +326,9 @@ def stim_compile(
     Raises
     ------
     ValueError
-        If the pattern's frame carries Clifford feedforward (cflow): stim
-        classical feedback is Pauli-only, so such patterns cannot be exported.
-        Use `graphqomb.stim_glue.clifft_compiler.clifft_compile` for them.
+        If ``backpropagate=True`` or the pattern carries Clifford feedforward
+        (cflow). For Clifford feedback, use
+        `graphqomb.stim_glue.clifft_compiler.clifft_compile`.
 
     Notes
     -----
@@ -344,17 +336,14 @@ def stim_compile(
     Pauli measurements (X, Y, Z basis) which correspond to Clifford operations.
     Non-Pauli measurements will raise a ValueError.
 
-    The default path expands detector and observable supports using the frame's
-    nominal-basis compilation methods, preserving the historical export path.
-    It leaves corrections implicit, including on unmeasured quantum outputs.
-    This path is retained until its planned deprecation in v0.8.0; no warning
-    is emitted yet.
+    Export writes the pattern's stored detector and observable supports
+    directly. Remaining Pauli corrections run as record-controlled gates
+    before measurements and on unmeasured quantum outputs.
 
-    For the Feedforward workflow, call ``Feedforward.backpropagate`` before
-    ``qompile`` and export with ``backpropagate=False``. Stored supports are
-    then serialized directly and remaining Pauli corrections are emitted as
-    record-controlled gates at measurement/output boundaries. Retained
-    corrections are not counted a second time in the supports.
+    .. versionchanged:: 0.8.0
+        Export no longer expands parities through the frame. To combine
+        corrections into parity supports, pass the result of
+        ``feedforward.backpropagate(graph)`` to ``qompile`` before export.
 
     Each parity check group compiles to a ``DETECTOR`` instruction, and the
     group's tag from `graphqomb.pauli_frame.PauliFrame.parity_check_tags` is
@@ -385,9 +374,14 @@ def stim_compile(
             "Clifford feedforward (cflow), which stim classical feedback cannot express."
         )
         raise ValueError(msg)
+    if backpropagate is not False:
+        msg = (
+            "stim_compile(backpropagate=True) was removed in 0.8.0. "
+            "Call Feedforward.backpropagate(graph) before qompile() and export with stim_compile(pattern)."
+        )
+        raise ValueError(msg)
     compiler = _StimCompiler(
         pattern,
-        backpropagate=backpropagate,
         emit_qubit_coords=emit_qubit_coords,
         noise_models=tuple(() if noise_models is None else noise_models),
         tick_duration=tick_duration,

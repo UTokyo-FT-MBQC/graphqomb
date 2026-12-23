@@ -68,7 +68,7 @@ schedule validation to ``qompile`` and checks that the scheduler uses the IR's g
 
 Use ``dataclasses.replace(ir, feedforward=...)`` to apply transformed feedforward
 before scheduling and lowering; both methods use the resulting IR's feedforward.
-Export with ``stim_compile(result.pattern, backpropagate=False)`` to serialize
+Export with ``stim_compile(result.pattern)`` to serialize
 those supports.
 
 Graph construction
