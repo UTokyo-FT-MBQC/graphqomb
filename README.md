@@ -57,11 +57,18 @@ uv add "graphqomb[stim]"
 ```
 
 Install optional [Clifft](https://pypi.org/project/clifft/) integration for noisy sampling with
-non-Clifford inputs such as `|T>` and Clifford feedforward (Clifft requires Python 3.12 or later):
+non-Clifford inputs such as `|T>` and Clifford feedforward (Clifft 0.15+, Python 3.12+):
 
 ```bash
 uv add "graphqomb[clifft]"
 ```
+
+For Clifford feedforward, use `clifft.compile(text, runtime_frame="auto")`.
+The exporter emits `CS` and `CS_DAG` directly on the reported probe bit for T injection.
+The Clifft importer accepts record-controlled single-qubit Cliffords such as
+`CS rec[-1] 2`, `CS_DAG rec[-1] 2` and `CH rec[-1] 2`. A conditional H before a CZ
+can require additional T resources. The importer raises `ValueError` if the
+frame cannot preserve the order of the remaining corrections.
 
 ### From Source
 

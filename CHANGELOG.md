@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Clifft feedback import**. The Clifft text and file importers accept record-controlled single-qubit Cliffords, including `CS`, `CS_DAG` and `CH`. The importer plans local Clifford+T decompositions per occurrence after expanding repeats, including for a conditional H before a CZ. It rejects conflicting correction orders and unresolved wire byproducts with a `ValueError`.
+
+### Changed
+
+- **Clifft feedforward**. The exporter now uses the measured record directly for conditional Clifford gates, including `CS` and `CS_DAG` for T injection. This removes the auxiliary control qubit. Use Clifft 0.15 or later and `clifft.compile(text, runtime_frame="auto")` for circuits with non-Pauli feedback.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

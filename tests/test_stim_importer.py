@@ -168,6 +168,20 @@ def test_stim_text_to_pattern_cancels_repeated_cz_in_one_tick_block() -> None:
     assert input_coordinates == {0: (0.0, 0.0, 0.0), 1: (1.0, 0.0, 0.0)}
 
 
+@pytest.mark.parametrize("between", ["TICK", "CX rec[-1] 1", "CY rec[-1] 1", "CZ rec[-1] 1"])
+def test_cz_cancellation_across_fragments_preserves_pauli_feedback(between: str) -> None:
+    ir = stim_text_to_ir(f"RX 0 1 2\nM 0\nCZ 1 2\n{between}\nCZ 1 2\nMX 1 2")
+    source, target, neighbor = (ir.record_to_node[i] for i in range(3))
+    assert not ir.graph.edges
+    flips_z = between.startswith(("CX", "CY"))
+    expected_z = {neighbor} if flips_z else set()
+    if between.startswith(("CY", "CZ")):
+        expected_z.add(target)
+    assert ir.feedforward.xflow.get(source, set()) == ({target} if flips_z else set())
+    assert ir.feedforward.zflow is not None
+    assert ir.feedforward.zflow.get(source, set()) == expected_z
+
+
 def test_stim_text_to_pattern_does_not_advance_z_for_cancelled_single_qubit_block() -> None:
     result = stim_text_to_pattern("QUBIT_COORDS(0, 0) 0\nH 0\nH 0")
     graph = result.pattern.frame.graphstate

@@ -71,13 +71,13 @@ Scope
 -----
 
 ``qompile(..., cflow=...)`` accepts general single-qubit Clifford corrections
-already placed at measurement/output boundaries. This is an execution
-interface, not a general conditional-gate transpiler or a determinism test.
-The current circuit transpilers do not lower arbitrary conditional Cliffords.
-The planned new circuit-side support is limited to diagonal :math:`S`,
-:math:`S^\dagger`, and :math:`Z`: they commute with CZ, and deferral must stop
-at the next non-diagonal operation or frontier change. General conditional
-gate decomposition and entangling feedback are outside that extension.
+already placed at measurement or output boundaries. The
+:doc:`Clifft importer <stim_glue/clifft_compiler>` accepts single-qubit
+Cliffords controlled by measurement records. The importer plans local Clifford+T
+decompositions for gates such as a conditional H before a CZ. The frame
+handles the remaining corrections. Import fails if their required source
+order is cyclic or conflicts with an adaptive measurement or a wire
+byproduct. Record-controlled entangling gates remain unsupported.
 
 General determinism criteria for branch-dependent measurement labels are
 future work. No Lambda-flow theorem or finder is implemented or claimed.

@@ -41,7 +41,8 @@ def test_t_signs_and_cancellation_in_every_sampled_branch(
 ) -> None:
     clifft = pytest.importorskip("clifft")
     result = clifft_text_to_pattern(f"RX 0\n{gates}\n{readout} 0\nOBSERVABLE_INCLUDE(0) rec[-1]", t_mode=mode)
-    program = clifft.compile(clifft_compile(result.pattern, preparation_gates=result.preparation_gates))
+    text = clifft_compile(result.pattern, preparation_gates=result.preparation_gates)
+    program = clifft.compile(text, runtime_frame="auto")
     sample = clifft.sample(program, shots=512, seed=9)
     assert np.all(np.asarray(sample.observables, dtype=bool)[:, 0] == expected)
     measured = [c.node for c in result.pattern if isinstance(c, M)]
@@ -80,7 +81,7 @@ OBSERVABLE_INCLUDE(0) rec[-3] rec[-2] rec[-1]
     imported = clifft_text_to_pattern(text, t_mode=mode, merge_safe_ticks=merge_safe_ticks)
     reference = clifft.sample(clifft.compile(text), shots=8192, seed=1)
     output = clifft_compile(imported.pattern, preparation_gates=imported.preparation_gates)
-    sample = clifft.sample(clifft.compile(output), shots=8192, seed=2)
+    sample = clifft.sample(clifft.compile(output, runtime_frame="auto"), shots=8192, seed=2)
     measured = [c.node for c in imported.pattern if isinstance(c, M)]
     columns = [measured.index(imported.record_to_node[index]) for index in range(3)]
     records = np.asarray(sample.measurements, dtype=bool)[:, columns]
@@ -98,7 +99,7 @@ def test_measurement_before_t_in_same_block_keeps_its_state(mode: Literal["measu
     clifft = pytest.importorskip("clifft")
     imported = clifft_text_to_pattern("R 0\nT 0\nH 0\nM 0\nT 0\nM 0", t_mode=mode)
     output = clifft_compile(imported.pattern, preparation_gates=imported.preparation_gates)
-    sample = clifft.sample(clifft.compile(output), shots=256, seed=4)
+    sample = clifft.sample(clifft.compile(output, runtime_frame="auto"), shots=256, seed=4)
     measured = [c.node for c in imported.pattern if isinstance(c, M)]
     first, second = (measured.index(imported.record_to_node[index]) for index in range(2))
     records = np.asarray(sample.measurements, dtype=bool)
@@ -168,6 +169,16 @@ def test_internal_preparation_gates_reject_input_nodes() -> None:
     graph.assign_meas_basis(node, AxisMeasBasis(Axis.X, Sign.PLUS))
     with pytest.raises(ValueError, match="not an internal node"):
         clifft_compile(qompile(graph, {}), preparation_gates={node: "T"})
+
+
+@pytest.mark.parametrize(("gate", "feedback"), [("T", "CS"), ("T_DAG", "CS_DAG")])
+def test_injection_uses_a_single_record_controlled_phase(gate: str, feedback: str) -> None:
+    imported = clifft_text_to_pattern(f"RX 0\n{gate} 0\nMX 0", t_mode="injection")
+    output = clifft_compile(imported.pattern, preparation_gates=imported.preparation_gates)
+    lines = output.splitlines()
+    index = lines.index("MX 0")
+    assert lines[index - 2 : index] == [f"{feedback} rec[-2] 0", "CZ rec[-1] 0"]
+    assert [line for line in lines if line.startswith(("T ", "T_DAG "))] == [f"{gate} 3"]
 
 
 def test_injection_ir_scheduler_keeps_probe_before_magic() -> None:
@@ -254,7 +265,7 @@ def test_optimized_t_wire_preserves_observable(mode: Literal["measurement", "inj
     text = "RX 0\nT 0\nH 0\nTICK\nH 0\nT_DAG 0\nMX 0\nOBSERVABLE_INCLUDE(0) rec[-1]"
     result = clifft_text_to_pattern(text, t_mode=mode, optimize_wire_teleportations=True)
     output = clifft_compile(result.pattern, preparation_gates=result.preparation_gates)
-    sample = clifft.sample(clifft.compile(output, normalize_syndromes=False), shots=512, seed=9)
+    sample = clifft.sample(clifft.compile(output, normalize_syndromes=False, runtime_frame="auto"), shots=512, seed=9)
     assert not np.asarray(sample.observables)[:, 0].any()
 
 

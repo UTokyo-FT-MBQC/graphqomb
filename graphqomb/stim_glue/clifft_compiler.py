@@ -21,6 +21,7 @@ import typing_extensions
 from graphqomb import clifford_algebra
 from graphqomb.common import Axis, AxisMeasBasis, MeasBasis, Plane, Sign, determine_pauli_axis, is_close_angle
 from graphqomb.pauli_frame import CliffordFrame
+from graphqomb.stim_glue._clifford_feedback import COSET_GATES
 from graphqomb.stim_glue.compiler import _StimCompiler
 
 if TYPE_CHECKING:
@@ -63,98 +64,28 @@ _SINGLE_QUBIT_GATES = frozenset(
 _PARAMETRIZED_GATES = frozenset({"R_X", "R_Y", "R_Z", "U3"})
 _GATE_PATTERN = re.compile(r"([A-Z][A-Z0-9_]*)(?:\(([^()]*)\))?")
 _HEAD_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
-_QUBIT_TARGET_PATTERN = re.compile(r"!?[XYZ]?(\d+)")
 _RECORD_INSTRUCTIONS = frozenset({"DETECTOR", "OBSERVABLE_INCLUDE", "REPEAT"})
-# Stim gates for each transversal coset, in application order.
-_COSET_GATES: dict[C1Element, tuple[str, ...]] = {
-    clifford_algebra.IDENTITY: (),
-    clifford_algebra.S: ("S",),
-    clifford_algebra.H: ("H",),
-    clifford_algebra.SH: ("H", "S"),
-    clifford_algebra.HS: ("S", "H"),
-    clifford_algebra.HSH: ("H", "S", "H"),
-}
+_S_DAG = clifford_algebra.inverse(clifford_algebra.S)
 
 
-def _controlled_s(control: int, target: int) -> tuple[str, ...]:
-    r"""Return controlled-S, whose phase exponent is a + t - (a XOR t) quarter turns.
+def _clifford(element: C1Element, target: int, *, record: str | None = None) -> tuple[str, ...]:
+    r"""Serialize a single-qubit Clifford, optionally conditioned on a measurement record.
 
     Returns
     -------
     `tuple`\[`str`, ...\]
         Clifft instructions in application order.
     """
-    return (f"T {control} {target}", f"CX {control} {target}", f"T_DAG {target}", f"CX {control} {target}")
-
-
-def _controlled_h(control: int, target: int) -> tuple[str, ...]:
-    r"""Return controlled-H as V CZ V^dagger, with V = W T W^dagger.
-
-    ``W = SQRT_X_DAG`` maps Z to Y, so V is a Y rotation by an eighth turn and
-    V Z V^dagger equals H modulo phase.
-
-    Returns
-    -------
-    `tuple`\[`str`, ...\]
-        Clifft instructions in application order.
-    """
-    rotate = (f"SQRT_X {target}", f"T_DAG {target}", f"SQRT_X_DAG {target}")
-    unrotate = (f"SQRT_X {target}", f"T {target}", f"SQRT_X_DAG {target}")
-    return (*rotate, f"CZ {control} {target}", *unrotate)
-
-
-def _controlled_clifford(element: C1Element, control: int, target: int) -> tuple[str, ...]:
-    r"""Return Clifft instructions applying ``element`` to ``target`` when ``control`` is one.
-
-    The control qubit must hold a computational basis state, so the
-    control-dependent global phase of each gadget is unobservable.
-
-    Parameters
-    ----------
-    element : `C1Element`
-        The single-qubit Clifford to apply, modulo phase.
-    control : `int`
-        Control qubit index.
-    target : `int`
-        Target qubit index.
-
-    Returns
-    -------
-    `tuple`\[`str`, ...\]
-        Clifft instructions in application order.
-    """
-    coset, x_pauli, z_pauli = clifford_algebra.decompose(element)
-    # element = coset * X^x * Z^z: Z acts first and the coset last.
-    ops: list[str] = []
-    if z_pauli:
-        ops.append(f"CZ {control} {target}")
-    if x_pauli:
-        ops.append(f"CX {control} {target}")
-    if coset == clifford_algebra.S:
-        ops.extend(_controlled_s(control, target))
-    elif coset == clifford_algebra.H:
-        ops.extend(_controlled_h(control, target))
-    elif coset == clifford_algebra.SH:
-        ops.extend((*_controlled_h(control, target), *_controlled_s(control, target)))
-    elif coset == clifford_algebra.HS:
-        ops.extend((*_controlled_s(control, target), *_controlled_h(control, target)))
-    elif coset == clifford_algebra.HSH:
-        ops.extend((f"H {target}", *_controlled_s(control, target), f"H {target}"))
-    return tuple(ops)
-
-
-def _clifford(element: C1Element, target: int) -> tuple[str, ...]:
-    r"""Return Stim instructions applying ``element`` to ``target`` modulo phase.
-
-    Returns
-    -------
-    `tuple`\[`str`, ...\]
-        Stim instructions in application order.
-    """
-    coset, x_pauli, z_pauli = clifford_algebra.decompose(element)
-    # element = coset * X^x * Z^z: Z acts first and the coset last.
-    gates = (*(("Z",) if z_pauli else ()), *(("X",) if x_pauli else ()), *_COSET_GATES[coset])
-    return tuple(f"{gate} {target}" for gate in gates)
+    gates: tuple[str, ...]
+    if element == _S_DAG:
+        gates = ("S_DAG",)
+    else:
+        coset, x_pauli, z_pauli = clifford_algebra.decompose(element)
+        # element = coset * X^x * Z^z: Z acts first and the coset last.
+        gates = (*(("Z",) if z_pauli else ()), *(("X",) if x_pauli else ()), *COSET_GATES[coset])
+    if record is None:
+        return tuple(f"{gate} {target}" for gate in gates)
+    return tuple(f"C{gate} {record} {target}" for gate in gates)
 
 
 def _normalize_fixed_controls(pattern: Pattern, fixed_controls: Mapping[int, bool] | None) -> dict[int, bool]:
@@ -215,20 +146,14 @@ def _normalize_preparation_gates(
     return normalized
 
 
-def _input_circuit_qubits(input_circuit: str) -> set[int]:
-    r"""Validate the input preparation circuit and collect its qubit targets.
-
-    Returns
-    -------
-    `set`\[`int`\]
-        Qubit indices targeted by the circuit.
+def _validate_input_circuit(input_circuit: str) -> None:
+    """Check that input preparation leaves the pattern's record indices unchanged.
 
     Raises
     ------
     ValueError
         If the circuit produces or references measurement records.
     """
-    qubits: set[int] = set()
     for raw_line in input_circuit.splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if not line:
@@ -243,10 +168,6 @@ def _input_circuit_qubits(input_circuit: str) -> set[int]:
         ):
             msg = f"The input circuit must not produce or reference measurement records: {raw_line.strip()!r}."
             raise ValueError(msg)
-        for token in line.split()[1:]:
-            if target := _QUBIT_TARGET_PATTERN.fullmatch(token):
-                qubits.add(int(target[1]))
-    return qubits
 
 
 class _ClifftCompiler(_StimCompiler):
@@ -273,8 +194,7 @@ class _ClifftCompiler(_StimCompiler):
         self._input_gates = input_gates
         self._input_circuit = input_circuit.strip()
         self._fixed_controls = fixed_controls
-        qubits = set(pattern.frame.graphstate.nodes) | _input_circuit_qubits(input_circuit)
-        self._ancilla = max(qubits, default=-1) + 1
+        _validate_input_circuit(input_circuit)
 
     @typing_extensions.override
     def _emit_prepared_state(self, node: int) -> None:
@@ -325,24 +245,18 @@ class _ClifftCompiler(_StimCompiler):
         )
         # The frame composes each source's events when its outcome is recorded.
         for source in sorted(sources, key=self._meas_order.__getitem__):
-            record = f"rec[{self._meas_order[source] - self._rec_index}]"
             fixed = self._fixed_controls.get(source)
+            if fixed is False:
+                continue
+            record = None if fixed else f"rec[{self._meas_order[source] - self._rec_index}]"
+            # The frame splits S-dagger into Z then S. Recombine only events
+            # with the same control and target, keeping the source order.
+            element = clifford_algebra.IDENTITY
             for target, correction in frame.correction_events.get(source, ()):
-                if target != node or fixed is False:
-                    continue
-                if fixed:
-                    for op in _clifford(correction, node):
-                        self._stim_io.write(f"{op}\n")
-                elif correction == clifford_algebra.X:
-                    self._stim_io.write(f"CX {record} {node}\n")
-                elif correction == clifford_algebra.Z:
-                    self._stim_io.write(f"CZ {record} {node}\n")
-                else:
-                    # Clifft feedback controls only CX/CZ: copy the record to a
-                    # basis-state ancilla and apply the controlled-Clifford gadget.
-                    self._stim_io.write(f"R {self._ancilla}\nCX {record} {self._ancilla}\n")
-                    for op in _controlled_clifford(correction, self._ancilla, node):
-                        self._stim_io.write(f"{op}\n")
+                if target == node:
+                    element = clifford_algebra.compose(correction, element)
+            for op in _clifford(element, node, record=record):
+                self._stim_io.write(f"{op}\n")
 
 
 def clifft_compile(  # ruff:ignore[too-many-arguments]
@@ -358,8 +272,9 @@ def clifft_compile(  # ruff:ignore[too-many-arguments]
 ) -> str:
     r"""Compile a pattern to Clifft circuit text.
 
-    The output is Stim syntax extended with Clifft's non-Clifford gates; pass
-    it to ``clifft.compile``. Install the optional dependency with
+    The output extends Stim syntax with Clifft gates. Pass it to
+    ``clifft.compile(text, runtime_frame="auto")`` to enable Clifford
+    feedforward. Install the optional dependency with
     ``pip install graphqomb[clifft]`` (Clifft requires Python 3.12 or later).
 
     Parameters
@@ -412,10 +327,10 @@ def clifft_compile(  # ruff:ignore[too-many-arguments]
     right before the corrected node's measurement, or at the end for
     unmeasured outputs, in the order of `graphqomb.pauli_frame.CliffordFrame`.
 
-    Clifft feedback controls only CX and CZ, so a conditional Clifford copies
-    its record to an ancilla, numbered after all other qubits, and applies a
-    controlled gadget of Clifford gates and T. Input gates, the input
-    circuit, and these gadgets are noiseless.
+    A reported measurement bit controls each correction directly, for
+    example ``CS rec[-2] 0`` or ``CS_DAG rec[-2] 0`` for T injection. These
+    instructions require Clifft 0.15 or later and ``runtime_frame="auto"``
+    or ``True``. Input gates, the input circuit, and corrections are noiseless.
 
     To sample Clifford feedforward decided by online decoding, compile one
     circuit per value ``c`` of the source with ``fixed_controls={source: c}``
@@ -427,7 +342,7 @@ def clifft_compile(  # ruff:ignore[too-many-arguments]
 
     >>> # import clifft
     >>> # text = clifft_compile(pattern, input_gates={magic: "T"}, noise_models=[DepolarizingNoiseModel(1e-3)])
-    >>> # result = clifft.sample(clifft.compile(text), shots=10_000)
+    >>> # result = clifft.sample(clifft.compile(text, runtime_frame="auto"), shots=10_000)
     """
     compiler = _ClifftCompiler(
         pattern,
