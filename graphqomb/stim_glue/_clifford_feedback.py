@@ -9,7 +9,6 @@ import numpy as np
 import stim
 
 from graphqomb import clifford_algebra as ca
-from graphqomb.stim_glue._parse import iter_instructions
 from graphqomb.stim_glue._t_gates import parse_t_circuit
 
 _PREFIX = "graphqomb.internal.feedback."
@@ -57,7 +56,7 @@ def parse_feedback_tag(tag: str) -> tuple[str, ca.C1Element] | None:
     """
     if not tag.startswith(_PREFIX):
         return None
-    name = tag.removeprefix(_PREFIX).partition(".")[0]
+    name = tag.removeprefix(_PREFIX)
     return "C" + name, _element(name)
 
 
@@ -95,21 +94,21 @@ def parse_clifft_circuit(text: str) -> stim.Circuit:
             if control[1]:
                 lines.append(f"{gate} {qubit}")
                 name = _inverse_name(gate)
-            head = f"C{name}" if name in {"X", "Y", "Z"} else f"CZ[{_PREFIX}{name}.{len(lines)}]"
+            head = f"C{name}" if name in {"X", "Y", "Z"} else f"CZ[{_PREFIX}{name}]"
             lines.append(f"{head} rec[{control[2]}] {qubit}")
     return parse_t_circuit("\n".join(lines))
 
 
-class LocalFeedbackRequiredError(Exception):
-    """A group of corrections cannot be deferred to the graph boundary."""
+def local_feedback_circuit(element: ca.C1Element, target: int) -> stim.Circuit:
+    """Apply a conditional Clifford in place using only Pauli feedback.
 
-    def __init__(self, tags: set[str]) -> None:
-        self.tags = tags
-        super().__init__(f"Feedback needs local lowering at {sorted(tags)}.")
-
-
-def _append_local(result: stim.Circuit, element: ca.C1Element, record: stim.GateTarget, target: int) -> None:
-    """Apply a conditional Clifford in place using only Pauli feedback."""
+    Returns
+    -------
+    stim.Circuit
+        A measurement-free sequence controlled by the most recent record.
+    """
+    result = stim.Circuit()
+    record = stim.target_rec(-1)
     coset, x, z = ca.decompose(element)
     if z:
         result.append("CZ", [record, target])
@@ -130,21 +129,4 @@ def _append_local(result: stim.Circuit, element: ca.C1Element, record: stim.Gate
                 result.append("SQRT_X_DAG", [target])
                 if rotation == "T_DAG":
                     result.append("CZ", [record, target])
-
-
-def lower_local_feedback(circuit: stim.Circuit, tags: set[str]) -> stim.Circuit:
-    """Keep feedback at its circuit position when frame deferral is unsafe.
-
-    Returns
-    -------
-    ``stim.Circuit``
-        Circuit with the selected controls expanded and all record offsets intact.
-    """
-    result = stim.Circuit()
-    for op in iter_instructions(circuit.flattened()):
-        if op.tag in tags and (feedback := parse_feedback_tag(op.tag)) is not None:
-            for record, qubit in op.target_groups():
-                _append_local(result, feedback[1], record, qubit.value)
-        else:
-            result.append(op)
     return result

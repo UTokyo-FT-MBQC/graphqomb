@@ -11,6 +11,7 @@ import stim
 from graphqomb import clifford_algebra as ca
 from graphqomb.command import M
 from graphqomb.stim_glue import (
+    UnsupportedInstructionError,
     clifft_compile,
     clifft_file_to_ir,
     clifft_file_to_pattern,
@@ -128,6 +129,35 @@ def test_cz_pair_separated_by_feedback(mode: Literal["measurement", "injection"]
 
 
 @pytest.mark.parametrize("mode", ["measurement", "injection"])
+@pytest.mark.parametrize("h_first", [True, False])
+def test_propagated_z_keeps_its_position_relative_to_h(
+    h_first: bool, mode: Literal["measurement", "injection"]
+) -> None:
+    # CZ X_2 CZ = Z_1 X_2. For control one, ZH|+> = |0> and HZ|+> = |1>.
+    h = "CH rec[-1] 1\n"
+    pair = "CZ 1 2\nCX rec[-1] 2\nCZ 1 2\n"
+    text = "R 0\nRX 1 2\nM !0\n" + (h + pair if h_first else pair + h) + "M 1"
+    records = _records(text, mode)
+    assert records[:, 0].all()
+    assert (records[:, 1] == (not h_first)).all()
+
+
+def test_disjoint_cat_ring_preserves_feedback_order_without_extra_magic() -> None:
+    text = """RX 3 4 5 6
+MPP[ancilla=cat] X3*Z4*Z5 X4*Z3*Z6
+TICK
+RX 0 1 2
+M 0 1
+CS rec[-1] 2
+CX rec[-2] 2
+MY 2"""
+    result = clifft_text_to_pattern(text, t_mode="injection")
+    assert not result.preparation_gates
+    measured = [cmd.node for cmd in result.pattern if isinstance(cmd, M)]
+    assert measured.index(result.record_to_node[3]) < measured.index(result.record_to_node[2])
+
+
+@pytest.mark.parametrize("mode", ["measurement", "injection"])
 def test_noncommuting_feedback_uses_gate_order_not_record_order(mode: Literal["measurement", "injection"]) -> None:
     # X S |+> = |-i> whereas S X |+> = |+i>.
     text = "RX 0 1 2\nM 0 1\nCS rec[-1] 2\nCX rec[-2] 2\nMY 2"
@@ -152,14 +182,57 @@ def test_ordering_preserves_fixed_pauli_readout_without_extra_resources(axis: st
     assert not records[records[:, 1], 2].any()
 
 
-def test_interleaved_controls_cannot_be_grouped_by_source() -> None:
+@pytest.mark.parametrize("mode", ["measurement", "injection"])
+def test_interleaved_controls_reject_conflicting_order(mode: Literal["measurement", "injection"]) -> None:
     # No ordering of two sources implements X^a S^b X^a by one gate per source.
     text = "RX 0 1 2\nM 0 1\nCX rec[-2] 2\nCS rec[-1] 2\nCX rec[-2] 2\nMY 2"
-    assert len(clifft_text_to_ir(text, t_mode="injection").preparation_gates) == 2
+    with pytest.raises(UnsupportedInstructionError, match="Conflicting Clifford feedback orders"):
+        clifft_text_to_ir(text, t_mode=mode)
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("RX 0 1 2 3\nM 0\nCH rec[-1] 1\nM 1 2\nCS rec[-1] 3\nCX rec[-2] 3\nMY 3", "adaptive measurement"),
+        ("RX 0 1\nM 0 1\nCS rec[-2] 1\nMY 1", "wire byproduct"),
+    ],
+)
+def test_unsupported_source_order_fails_during_import(text: str, reason: str) -> None:
+    with pytest.raises(UnsupportedInstructionError, match=reason):
+        clifft_text_to_pattern(text)
+
+
+def test_feedback_cycle_across_three_targets_is_rejected() -> None:
+    text = """RX 0 1 2 3 4 5
+M 0 1 2
+CS rec[-3] 3
+CX rec[-2] 3
+CS rec[-2] 4
+CX rec[-1] 4
+CS rec[-1] 5
+CX rec[-3] 5
+MY 3 4 5"""
+    with pytest.raises(ValueError, match="Cycle detected"):
+        clifft_text_to_ir(text)
+
+
+def test_only_last_repeat_needs_local_h_before_cz() -> None:
+    body = "MRX 1\nCH rec[-1] 1\n"
+    for middle in (f"REPEAT 8 {{\n{body}}}\n", body * 8):
+        text = f"R 1\nRX 2\n{middle}CZ 1 2\nMX 1 2"
+        ir = clifft_text_to_ir(text, t_mode="injection")
+        assert len(ir.preparation_gates) == 2
+        assert all(ir.record_to_node[i] in ir.feedforward.cflow for i in range(7))
+
+
+def test_local_h_preserves_older_record_in_batched_controls() -> None:
+    text = "R 0 1\nRX 2 3 4\nM !0 1\nCH rec[-2] 2 rec[-1] 3\nCZ 2 4\nM 2\nMX 3 4"
+    ir = clifft_text_to_ir(text, t_mode="injection")
+    assert len(ir.preparation_gates) == 2
+    assert ir.feedforward.cflow[ir.record_to_node[1]] == {ir.record_to_node[3]: ca.H}
     records = _records(text, "injection")
-    selected = records[records[:, 1]]
-    assert set(selected[:, 0]) == {False, True}
-    np.testing.assert_array_equal(selected[:, 2], selected[:, 0])
+    assert records[:, 0].all()
+    assert not records[:, 1:].any()
 
 
 @pytest.mark.parametrize("mode", ["measurement", "injection"])

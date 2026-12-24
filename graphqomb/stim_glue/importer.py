@@ -16,6 +16,7 @@ import math
 import warnings
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from itertools import combinations, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -31,7 +32,7 @@ from graphqomb.graphstate import GraphState, compose_into, odd_neighbors
 from graphqomb.qeccode import StabilizerGraphStateBuildResult, YFoliation, build_graph_state
 from graphqomb.qompiler import qompile
 from graphqomb.scheduler import Scheduler
-from graphqomb.stim_glue._clifford_feedback import LocalFeedbackRequiredError, parse_feedback_tag
+from graphqomb.stim_glue._clifford_feedback import local_feedback_circuit, parse_feedback_tag
 from graphqomb.stim_glue._parse import (
     DIRECT_MEASUREMENT_AXES,
     MEASURE_RESET_AXES,
@@ -70,6 +71,7 @@ _MIN_CAT_LEGS = 3
 _MPP_ANCILLA_TAG_PREFIX = "ancilla="
 _MPP_PATH_TAG = "gq1.path"
 _PAULIS = {Axis.X: ca.X, Axis.Y: ca.Y, Axis.Z: ca.Z}
+_PAULI_GATES = frozenset(_PAULIS.values())
 _FEEDBACK_AXES = {
     ("CX", 0): Axis.X,
     ("CY", 0): Axis.Y,
@@ -371,6 +373,8 @@ class _Fragment:
     graph: GraphState
     wire_flow: Feedforward
     record_nodes: dict[int, int]
+    # Only unitary fragments can join two continuing inputs by a CZ.
+    boundary_czs: tuple[tuple[int, int], ...] = ()
     feedback_targets: tuple[_FeedbackTarget, ...] = ()
     mpp_extractions: tuple[StimMppExtraction, ...] = ()
     # Corrections on re-prepared wires supplement the Z flow derived from
@@ -420,12 +424,12 @@ class _AnalyzedInstruction:
     feedback_corrections: tuple[_FeedbackCorrection, ...]
 
 
-@dataclass(frozen=True)
+# Distinguish different occurrences even when record, target and gate match.
+@dataclass(frozen=True, eq=False)
 class _FeedbackCorrection:
     record_index: int
     stim_id: int
     gate: ca.C1Element
-    tag: str
 
 
 @dataclass(frozen=True)
@@ -433,7 +437,6 @@ class _FeedbackTarget:
     record_index: int
     node: int
     gate: ca.C1Element
-    tag: str
     past_neighbors: frozenset[int] = frozenset()
 
 
@@ -453,6 +456,7 @@ class _DirectMeasurement:
 
 @dataclass(frozen=True)
 class _CircuitAnalysis:
+    has_clifford_feedback: bool
     blocks: tuple[tuple[_AnalyzedInstruction, ...], ...]
     measurement_count: int
     input_initializations: dict[int, Initialization]
@@ -757,7 +761,10 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
         allow_t=t_mode is not None,
     )
 
-    build = _fragments_from_blocks(analysis.blocks, context=context)
+    blocks = analysis.blocks
+    if analysis.has_clifford_feedback:
+        blocks = _lower_feedback_blocks(blocks, idealized.zero_record_indices)
+    build = _fragments_from_blocks(blocks, context=context)
     fragment = _compose_fragments(build.fragments)
     if optimize_wire_teleportations:
         _optimize_wire_teleportations(fragment)
@@ -775,7 +782,6 @@ def _import_circuit_ir(  # ruff:ignore[too-many-locals, too-many-arguments]
         parity_check_groups.append({ring.flag_node})
         parity_check_tags.append(CAT_FLAG_TAG)
     xflow, zflow, cflow = _flows_with_feedback(fragment, zero_record_indices=idealized.zero_record_indices)
-    _simplify_ancilla_flow(fragment, xflow, zflow)
     preparation_gates: dict[int, str] = {}
     if t_mode == "injection":
         preparation_gates, injection_flow = inject_t_measurements(fragment.graph, xflow, zflow)
@@ -1346,11 +1352,12 @@ class _CircuitAnalyzer:
     separately by `graphqomb.stim_glue._parse.collect_record_annotations`.
     """
 
-    def __init__(self, *, allow_clifft: bool = False) -> None:
+    def __init__(self, *, allow_clifft: bool = False, measurement_count: int = 0) -> None:
         self.allow_clifft = allow_clifft
         self.blocks: list[tuple[_AnalyzedInstruction, ...]] = []
         self.current_block: list[_AnalyzedInstruction] = []
-        self.measurement_count = 0
+        self.measurement_count = measurement_count
+        self.has_clifford_feedback = False
         self.input_initializations: dict[int, Initialization] = {}
         self.direct_measurements: list[_DirectMeasurement] = []
         self.block_has_unitary = False
@@ -1386,6 +1393,8 @@ class _CircuitAnalyzer:
             measurement_count=self.measurement_count,
             allow_clifft=self.allow_clifft,
         )
+        if self.allow_clifft and feedback_corrections and feedback_corrections[0].gate not in _PAULI_GATES:
+            self.has_clifford_feedback = True
         analyzed = _AnalyzedInstruction(
             instruction,
             record_indices,
@@ -1419,6 +1428,7 @@ class _CircuitAnalyzer:
 
     def _result(self) -> _CircuitAnalysis:
         return _CircuitAnalysis(
+            has_clifford_feedback=self.has_clifford_feedback,
             blocks=tuple(self.blocks),
             measurement_count=self.measurement_count,
             input_initializations=self.input_initializations,
@@ -1483,9 +1493,7 @@ def _feedback_corrections_from_instruction(
             measurement_count=measurement_count,
             instruction_name=name,
         )
-        corrections.append(
-            _FeedbackCorrection(next(iter(record_indices)), stim_id, gate, instruction.tag if feedback else "")
-        )
+        corrections.append(_FeedbackCorrection(next(iter(record_indices)), stim_id, gate))
     return tuple(corrections)
 
 
@@ -1544,6 +1552,119 @@ def _append_ideal_pauli_measurements(
                 )
             )
         circuit.append("MPP", product_targets, tag=instruction.tag)
+
+
+@dataclass
+class _FeedbackPlan:
+    """Scan normalized blocks backwards, before constructing any graph.
+
+    On each wire the next J or product measurement blocks non-Z-preserving
+    gates. Until then the parity of CZs to each distinct wire endpoint
+    determines whether a gate can move. A direct readout ends the wire.
+    """
+
+    local: set[_FeedbackCorrection] = field(default_factory=set)
+    steps: set[int] = field(default_factory=set)
+    epoch: Counter[int] = field(default_factory=Counter)
+    edges: dict[int, set[tuple[int, int]]] = field(default_factory=dict)
+    pending_x: dict[int, list[_FeedbackCorrection]] = field(default_factory=dict)
+
+    def control(self, correction: _FeedbackCorrection) -> None:
+        q, gate = correction.stim_id, correction.gate
+        if not ca.is_z_axis_preserving(gate) and (q in self.steps or self.edges.get(q)):
+            self.local.add(correction)
+        elif gate.x_axis != Axis.X:
+            # A preceding J supplies an independent X byproduct.
+            self.pending_x.setdefault(q, []).append(correction)
+
+    def advance(self, op: _AnalyzedInstruction) -> None:
+        name = op.instruction.name
+        if name == "CZ":
+            for a, b in op.instruction.target_groups():
+                for q, other in ((a.value, b.value), (b.value, a.value)):
+                    self.edges.setdefault(q, set()).symmetric_difference_update({(other, self.epoch[other])})
+            return
+        for q in op.qubit_ids:
+            self.epoch[q] += 1
+            self.edges.pop(q, None)
+            if name in DIRECT_MEASUREMENT_AXES or name in RESET_AXES:
+                self.steps.discard(q)
+                self.pending_x.pop(q, None)
+            else:
+                self.steps.add(q)
+                if name != "MPP":
+                    self.local.update(self.pending_x.pop(q, ()))
+
+
+def _plan_local_feedback(
+    blocks: Sequence[Sequence[_AnalyzedInstruction]], zero_records: frozenset[int]
+) -> set[_FeedbackCorrection]:
+    """Identify individual controls to expand before building any graphs.
+
+    Returns
+    -------
+    set
+        Controls requiring a local decomposition in the expanded circuit.
+    """
+    plan = _FeedbackPlan()
+    for block in reversed(blocks):
+        for op in reversed(block):
+            if not op.feedback_corrections:
+                plan.advance(op)
+                continue
+            for control in op.feedback_corrections:
+                if control.gate not in _PAULI_GATES and control.record_index not in zero_records:
+                    plan.control(control)
+    return plan.local
+
+
+@lru_cache(maxsize=128)
+def _normalized_feedback_gadget(gate: ca.C1Element, stim_id: int) -> stim.Circuit:
+    """Reuse the same short gate sequence across repetitions.
+
+    Returns
+    -------
+    stim.Circuit
+        Normalized gadget for read-only analysis with a relative record.
+    """
+    normalized, _ = _normalize_import_circuit(local_feedback_circuit(gate, stim_id), allow_t=True)
+    return normalized
+
+
+def _lower_feedback_blocks(
+    blocks: tuple[tuple[_AnalyzedInstruction, ...], ...], zero_records: frozenset[int]
+) -> tuple[tuple[_AnalyzedInstruction, ...], ...]:
+    """Expand selected controls without rebuilding unrelated circuit blocks.
+
+    Returns
+    -------
+    tuple
+        The original blocks if all controls can use the frame, otherwise
+        blocks with local gadgets inserted in the original instruction order.
+    """
+    local = _plan_local_feedback(blocks, zero_records)
+    if not local:
+        return blocks
+    result: list[tuple[_AnalyzedInstruction, ...]] = []
+    for block in blocks:
+        if not any(c in local for op in block for c in op.feedback_corrections):
+            result.append(block)
+            continue
+        for op in block:
+            if not op.feedback_corrections:
+                result.append((op,))
+                continue
+            for control in op.feedback_corrections:
+                if control not in local:
+                    single = replace(op, qubit_ids=frozenset({control.stim_id}), feedback_corrections=(control,))
+                    result.append((single,))
+                    continue
+                normalized = _normalized_feedback_gadget(control.gate, control.stim_id)
+                # The gadget produces no records. Bind its rec[-1] directly
+                # to the original absolute record, even inside a repeat.
+                analyzer = _CircuitAnalyzer(measurement_count=control.record_index + 1)
+                result.extend(analyzer.analyze(normalized).blocks)
+    return tuple(result)
 
 
 def _fragments_from_blocks(  # ruff:ignore[too-many-locals]
@@ -1778,7 +1899,6 @@ def _feedback_fragment(
                 record_index=correction.record_index,
                 node=node_by_stim_id[correction.stim_id],
                 gate=correction.gate,
-                tag=correction.tag,
             )
             for correction in corrections
         ),
@@ -1851,7 +1971,7 @@ def _unitary_fragment(  # ruff:ignore[too-many-arguments]
         _append_unitary_instruction(circuit, instruction, stim_to_local, allow_t=context.allow_t)
 
     local = _circuit2graph_context(circuit, CircuitScheduleStrategy.PARALLEL)
-    graph, node_map = _copy_graph_with_qindices(local.graph, local_to_global)
+    graph, node_map, boundary_czs = _copy_graph_with_qindices(local.graph, local_to_global)
     xflow = _remap_flow(local.gflow, node_map)
     z_span = _apply_unitary_coordinates(
         graph,
@@ -1865,6 +1985,7 @@ def _unitary_fragment(  # ruff:ignore[too-many-arguments]
             graph=graph,
             wire_flow=Feedforward(xflow),
             record_nodes={},
+            boundary_czs=boundary_czs,
         ),
         z_base + z_span,
     )
@@ -1922,11 +2043,16 @@ def _apply_unitary_coordinates(
 def _copy_graph_with_qindices(
     graph: GraphState,
     local_to_global: Mapping[int, int],
-) -> tuple[GraphState, dict[int, int]]:
+) -> tuple[GraphState, dict[int, int], tuple[tuple[int, int], ...]]:
     copied = GraphState()
     node_map = {node: copied.add_node() for node in sorted(graph.nodes)}
+    inputs = graph.input_node_indices
+    boundary_czs = []
     for node1, node2 in graph.edges:
-        copied.add_edge(node_map[node1], node_map[node2])
+        a, b = node_map[node1], node_map[node2]
+        copied.add_edge(a, b)
+        if node1 in inputs and node2 in inputs:
+            boundary_czs.append((a, b))
     for node, q_index in graph.input_node_indices.items():
         copied.register_input(node_map[node], local_to_global[q_index])
     for node, q_index in graph.output_node_indices.items():
@@ -1937,7 +2063,7 @@ def _copy_graph_with_qindices(
         copied.apply_local_clifford(node_map[node], local_clifford)
     for node, coordinate in graph.coordinates.items():
         copied.set_coordinate(node_map[node], coordinate)
-    return copied, node_map
+    return copied, node_map, tuple(boundary_czs)
 
 
 def _append_unitary_instruction(
@@ -2402,18 +2528,19 @@ def _mpp_flow(
     return xflow
 
 
-def _cancel_boundary_czs(left: GraphState, right: GraphState) -> None:
-    """Cancel repeated CZs on two continuing wires across a feedback boundary.
+def _cancel_boundary_czs(left: GraphState, right: _Fragment) -> None:
+    """Cancel CZ pairs on unchanged wire endpoints before composing fragments.
 
-    Both fragment graphs belong to this import. The saved neighbors at each
-    feedback instruction still distinguish CZs before and after the gate.
+    The saved neighbors at each feedback still distinguish earlier and
+    later CZs. Look only at input pairs collected during the unitary copy.
     """
     outputs = left.output_q_index_to_node
-    boundary = {node: outputs[q] for node, q in right.input_node_indices.items() if q in outputs}
-    for a, b in right.edges:
-        if a in boundary and b in boundary and boundary[b] in left.neighbors(boundary[a]):
-            left.remove_edge(boundary[a], boundary[b])
-            right.remove_edge(a, b)
+    inputs = right.graph.input_node_indices
+    for a, b in right.boundary_czs:
+        u, v = outputs[inputs[a]], outputs[inputs[b]]
+        if v in left.neighbors(u):
+            left.remove_edge(u, v)
+            right.graph.remove_edge(a, b)
 
 
 def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
@@ -2443,8 +2570,8 @@ def _compose_fragments(fragments: Sequence[_Fragment]) -> _Fragment:
     mpp_legs = dict(first.mpp_legs)
 
     for fragment in fragments[1:]:
-        if feedback_targets:
-            _cancel_boundary_czs(graph, fragment.graph)
+        if fragment.boundary_czs:
+            _cancel_boundary_czs(graph, fragment)
         node_map2 = compose_into(graph, fragment.graph)
         for record_index, ring in fragment.cat_rings.items():
             cat_rings[record_index] = MppCatRing(
@@ -2634,23 +2761,36 @@ def _apply_single_measurements(
     return replace(fragment, record_nodes=record_nodes)
 
 
+_FeedbackEvents = dict[int, list[tuple[int, ca.C1Element]]]
+
+
 def _defer_feedback(
-    graph: GraphState, feedback: _FeedbackTarget, source: int, zflow: dict[int, set[int]], local: set[str]
+    graph: GraphState, feedback: _FeedbackTarget, source: int, zflow: dict[int, set[int]], events: _FeedbackEvents
 ) -> None:
-    """Account for CZs between a feedback instruction and the measurement boundary."""
+    """Propagate a correction through later CZs, keeping its circuit position.
+
+    Raises
+    ------
+    UnsupportedInstructionError
+        If a combination of controls would still require a nonlocal correction.
+    """
     gate = feedback.gate
     if gate.z_sign == 1 and ca.is_z_axis_preserving(gate):
         return
-    # A later CZ can either insert a new edge or cancel an existing one.
     later = graph.neighbors(feedback.node) ^ feedback.past_neighbors
     if not later:
         return
-    if ca.is_z_axis_preserving(gate):
-        # A sign reversal of Z leaves a Z on each later CZ neighbor.
+    if not ca.is_z_axis_preserving(gate):
+        msg = f"Cannot defer Clifford feedback from record {feedback.record_index} across a later CZ."
+        raise UnsupportedInstructionError(msg)
+    # A propagated Z must stay on the correct side of any H on its
+    # neighbor, including an H controlled by this very same record.
+    if events:
+        for neighbor in later & events.keys():
+            events[neighbor].append((source, ca.Z))
+            later.remove(neighbor)
+    if later:
         zflow.setdefault(source, set()).symmetric_difference_update(later)
-    else:
-        # Conjugation by a later CZ would make this gate nonlocal.
-        local.add(feedback.tag)
 
 
 def _flows_with_feedback(
@@ -2664,12 +2804,13 @@ def _flows_with_feedback(
         # Explicit entries carry the post-measurement continuation corrections.
         zflow.setdefault(node, set()).symmetric_difference_update(targets)
 
+    _simplify_ancilla_flow(fragment, xflow, zflow)
+
     # Keep the order of all corrections on targets with non-Pauli feedback.
     # On every other target, Pauli corrections simply add modulo two.
-    events: dict[int, list[tuple[int, ca.C1Element, str]]] = {
-        feedback.node: [] for feedback in fragment.feedback_targets if feedback.tag
+    events: _FeedbackEvents = {
+        feedback.node: [] for feedback in fragment.feedback_targets if feedback.gate not in _PAULI_GATES
     }
-    local: set[str] = set()
     for feedback in fragment.feedback_targets:
         source_nodes = _record_indices_to_nodes(
             frozenset({feedback.record_index}), fragment.record_nodes, zero_record_indices=zero_record_indices
@@ -2679,19 +2820,19 @@ def _flows_with_feedback(
         source = next(iter(source_nodes))
         node, gate = feedback.node, feedback.gate
         if node in events:
-            events[node].append((source, gate, feedback.tag))
+            events[node].append((source, gate))
         else:
             if gate in {ca.X, ca.Y}:
                 xflow.setdefault(source, set()).symmetric_difference_update({node})
             if gate in {ca.Z, ca.Y}:
                 zflow.setdefault(source, set()).symmetric_difference_update({node})
-        _defer_feedback(fragment.graph, feedback, source, zflow, local)
-    if local:
-        raise LocalFeedbackRequiredError(local)
+        _defer_feedback(fragment.graph, feedback, source, zflow, events)
+    if not events:
+        return xflow, zflow, {}
     _check_wire_byproducts(events, xflow, zflow)
     products: dict[int, dict[int, ca.C1Element]] = {}
     for node, controls in events.items():
-        for source, gate, _ in controls:
+        for source, gate in controls:
             by_target = products.setdefault(source, {})
             by_target[node] = ca.compose(gate, by_target.get(node, ca.IDENTITY))
     # Extract Pauli factors before propagating X through any new injection probes.
@@ -2700,52 +2841,26 @@ def _flows_with_feedback(
     return xflow, zflow, cflow
 
 
-def _check_wire_byproducts(
-    events: dict[int, list[tuple[int, ca.C1Element, str]]],
-    xflow: dict[int, set[int]],
-    zflow: dict[int, set[int]],
-) -> None:
-    """Check for noncommuting wire corrections from a different source.
+def _check_wire_byproducts(events: _FeedbackEvents, xflow: dict[int, set[int]], zflow: dict[int, set[int]]) -> None:
+    """Reject unresolved wire byproducts before combining correction events.
 
     Raises
     ------
-    LocalFeedbackRequiredError
-        If reordering a gate with a wire byproduct could change the result.
+    UnsupportedInstructionError
+        If a different source's byproduct could change the gate order.
     """
-    if not events:
-        return
-    local: set[str] = set()
     for flow, pauli in ((xflow, ca.X), (zflow, ca.Z)):
         for source, targets in flow.items():
             for node in (targets & events.keys()) - {source}:
-                for other, gate, tag in events[node]:
-                    if tag and source != other and ca.compose(gate, pauli) != ca.compose(pauli, gate):
-                        local.add(tag)
-    if local:
-        raise LocalFeedbackRequiredError(local)
-
-
-def _feedback_precedence(
-    events: dict[int, list[tuple[int, ca.C1Element, str]]],
-) -> dict[tuple[int, int], set[str]]:
-    """Find which pairs of records must be processed in a particular order.
-
-    Returns
-    -------
-    dict
-        Ordered pairs of sources and the tagged controls requiring each order.
-    """
-    order: dict[tuple[int, int], set[str]] = {}
-    for controls in events.values():
-        for (first, a, tag_a), (second, b, tag_b) in combinations(controls, 2):
-            if first != second and ca.compose(a, b) != ca.compose(b, a):
-                order.setdefault((first, second), set()).update({tag_a, tag_b} - {""})
-    return order
+                for other, gate in events[node]:
+                    if source != other and ca.compose(gate, pauli) != ca.compose(pauli, gate):
+                        msg = f"Clifford feedback on node {node} conflicts with a wire byproduct from node {source}."
+                        raise UnsupportedInstructionError(msg)
 
 
 def _order_feedback_sources(
     graph: GraphState,
-    events: dict[int, list[tuple[int, ca.C1Element, str]]],
+    events: _FeedbackEvents,
     xflow: dict[int, set[int]],
     zflow: dict[int, set[int]],
     cflow: dict[int, dict[int, ca.C1Element]],
@@ -2758,26 +2873,32 @@ def _order_feedback_sources(
 
     Raises
     ------
-    LocalFeedbackRequiredError
-        If a source has an adaptive basis or the order would create a cycle.
+    UnsupportedInstructionError
+        If the required orders conflict or a source has an adaptive basis.
     """
-    order = _feedback_precedence(events)
+    order = {
+        (first, second)
+        for controls in events.values()
+        for (first, a), (second, b) in combinations(controls, 2)
+        if first != second and ca.compose(a, b) != ca.compose(b, a)
+    }
     if not order:
         return
-    for (first, second), tags in order.items():
+    for first, second in order:
+        if (second, first) in order:
+            msg = f"Conflicting Clifford feedback orders between source nodes {first} and {second}."
+            raise UnsupportedInstructionError(msg)
         if second in xflow.get(first, ()) or second in zflow.get(first, ()) or second in cflow.get(first, {}):
             continue
         axis = determine_pauli_axis(graph.meas_bases[second])
         if second in events or axis is None:
-            raise LocalFeedbackRequiredError(tags)
+            msg = f"Cannot order Clifford feedback from node {first} before adaptive measurement on node {second}."
+            raise UnsupportedInstructionError(msg)
         if axis in {Axis.X, Axis.Y}:
             xflow.setdefault(first, set()).add(second)
         if axis in {Axis.Z, Axis.Y}:
             zflow.setdefault(first, set()).add(second)
-    try:
-        check_dag(dag_from_flow(graph, xflow, zflow, cflow))
-    except ValueError as exc:
-        raise LocalFeedbackRequiredError({tag for tags in order.values() for tag in tags}) from exc
+    check_dag(dag_from_flow(graph, xflow, zflow, cflow))
 
 
 def _measurement_annotations(
@@ -2841,7 +2962,6 @@ def _capture_feedback_targets(
             record_index=feedback.record_index,
             node=node_map[feedback.node],
             gate=feedback.gate,
-            tag=feedback.tag,
             past_neighbors=frozenset(graph.neighbors(node_map[feedback.node])),
         )
         for feedback in feedback_targets

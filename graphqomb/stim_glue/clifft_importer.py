@@ -13,11 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from graphqomb.circuit import CircuitScheduleStrategy, _validate_schedule_strategy
 from graphqomb.qeccode import YFoliation
-from graphqomb.stim_glue._clifford_feedback import (
-    LocalFeedbackRequiredError,
-    lower_local_feedback,
-    parse_clifft_circuit,
-)
+from graphqomb.stim_glue._clifford_feedback import parse_clifft_circuit
 from graphqomb.stim_glue.importer import StimImportIR, StimImportResult, _import_circuit_ir, _schedule_and_lower
 
 if TYPE_CHECKING:
@@ -38,10 +34,10 @@ def clifft_text_to_ir(  # ruff:ignore[too-many-arguments]
 
     Write each T or record-controlled Clifford instruction on its own line,
     including inside REPEAT blocks. Corrections that can be deferred to a
-    measurement or output use the frame. Other corrections are decomposed
-    locally using Pauli feedback and additional Clifford+T gates, with T
-    resources determined by t_mode. Source noise is removed. The other
-    options are those of `stim_circuit_to_ir`.
+    measurement or output use the frame. The importer plans local
+    Clifford+T decompositions per occurrence for corrections such as
+    a conditional H before a CZ. It rejects unresolved order conflicts.
+    Source noise is removed. The other options are those of `stim_circuit_to_ir`.
 
     Parameters
     ----------
@@ -68,29 +64,22 @@ def clifft_text_to_ir(  # ruff:ignore[too-many-arguments]
     Raises
     ------
     ValueError
-        If t_mode is unknown, or the text uses reserved transport tags or
-        unsupported syntax.
+        If t_mode is unknown, the text uses reserved transport tags or
+        unsupported syntax, or the frame cannot preserve correction order.
     """
     if t_mode not in {"measurement", "injection"}:
         msg = f"Unknown T lowering mode: {t_mode!r}."
         raise ValueError(msg)
     # Stim handles the grammar, target validation, repeats and rec offsets.
-    circuit = parse_clifft_circuit(text)
-    while True:
-        try:
-            return _import_circuit_ir(
-                circuit,
-                t_mode=t_mode,
-                coord_dims=coord_dims,
-                y_foliation=y_foliation,
-                mpp_ancilla=mpp_ancilla,
-                merge_safe_ticks=merge_safe_ticks,
-                optimize_wire_teleportations=optimize_wire_teleportations,
-            )
-        except LocalFeedbackRequiredError as exc:
-            # Each retry eliminates at least one tagged instruction. New wire
-            # byproducts can affect whether a later correction is deferrable.
-            circuit = lower_local_feedback(circuit, exc.tags)
+    return _import_circuit_ir(
+        parse_clifft_circuit(text),
+        t_mode=t_mode,
+        coord_dims=coord_dims,
+        y_foliation=y_foliation,
+        mpp_ancilla=mpp_ancilla,
+        merge_safe_ticks=merge_safe_ticks,
+        optimize_wire_teleportations=optimize_wire_teleportations,
+    )
 
 
 def clifft_file_to_ir(  # ruff:ignore[too-many-arguments]
@@ -169,7 +158,8 @@ def clifft_text_to_pattern(  # ruff:ignore[too-many-arguments]
     ------
     ValueError
         If t_mode is unknown, the text uses reserved transport tags or unsupported
-        syntax, or scheduling fails with the requested schedule_config.
+        syntax, the frame cannot preserve correction order, or scheduling fails
+        with the requested schedule_config.
     """  # ruff:ignore[docstring-extraneous-exception]
     _validate_schedule_strategy(schedule_strategy)
     return _schedule_and_lower(

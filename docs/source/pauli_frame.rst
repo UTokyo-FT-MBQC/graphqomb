@@ -73,10 +73,11 @@ Scope
 ``qompile(..., cflow=...)`` accepts general single-qubit Clifford corrections
 already placed at measurement or output boundaries. The
 :doc:`Clifft importer <stim_glue/clifft_compiler>` accepts single-qubit
-Cliffords controlled by measurement records. It uses the frame when it can
-defer the gate safely. Otherwise it preserves the circuit order through a
-local Clifford+T decomposition with Pauli feedback. Record-controlled
-entangling gates remain unsupported.
+Cliffords controlled by measurement records. The importer plans local Clifford+T
+decompositions for gates such as a conditional H before a CZ. The frame
+handles the remaining corrections. Import fails if their required source
+order is cyclic or conflicts with an adaptive measurement or a wire
+byproduct. Record-controlled entangling gates remain unsupported.
 
 General determinism criteria for branch-dependent measurement labels are
 future work. No Lambda-flow theorem or finder is implemented or claimed.

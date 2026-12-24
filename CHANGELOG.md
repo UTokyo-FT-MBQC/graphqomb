@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Clifft feedback import**. The Clifft text and file importers accept record-controlled single-qubit Cliffords, including `CS`, `CS_DAG` and `CH`. Gates that cannot be deferred safely use a local Clifford+T decomposition with Pauli feedback. This can increase the number of T resources.
+- **Clifft feedback import**. The Clifft text and file importers accept record-controlled single-qubit Cliffords, including `CS`, `CS_DAG` and `CH`. The importer plans local Clifford+T decompositions per occurrence after expanding repeats, including for a conditional H before a CZ. It rejects conflicting correction orders and unresolved wire byproducts with a `ValueError`.
 
 ### Changed
 

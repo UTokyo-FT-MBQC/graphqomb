@@ -103,13 +103,29 @@ source conditioned on the first record adds a dependency and changes only
 the phase of the measured branch. For instance, the exported circuit may
 contain a conditional X immediately before an X measurement.
 
-Some gates cannot be deferred, such as a conditional H before a CZ on its
-target. The same applies when the required order is cyclic or a correction
-conflicts with a wire byproduct. The importer then decomposes the affected
-gate at its original position using Pauli feedback and Clifford+T gates.
-This needs no extra control qubit, but can add non-Pauli measurements or
-magic states according to ``t_mode``. The importer does not accept
-quantum-controlled S or H, or record-controlled multi-qubit operations.
+The importer plans local decompositions after expanding REPEAT and before
+building the graph. For example, a conditional H followed by a CZ on its
+target can require a local Clifford+T circuit with Pauli feedback. A
+preceding wire teleportation can also require a local decomposition when
+its X correction does not commute with the gate. Only the affected
+occurrences consume additional T resources according to ``t_mode``.
+
+The importer raises ``ValueError`` if the remaining corrections require
+a cyclic source order, a new ordering constraint on an adaptive readout,
+or an unsafe reordering with a wire byproduct. For example, the following
+sequence would require each of the two records to precede the other.
+
+.. code-block:: text
+
+   M 0 1
+   CX rec[-2] 2
+   CS rec[-1] 2
+   CX rec[-2] 2
+   MY 2
+
+The importer also rejects any remaining correction that would become
+nonlocal across a CZ. Quantum-controlled S or H and record-controlled
+multi-qubit operations remain unsupported.
 
 Reimporting an exported circuit constructs a new schedule. Even if the T
 count stays the same, scheduling many magic states at once can increase
